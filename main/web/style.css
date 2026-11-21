@@ -16,6 +16,7 @@ h2 { font-size: .95rem; margin: 0 0 .4rem; }
 .metric b { font-size: 1.35rem; font-variant-numeric: tabular-nums; }
 .metric small { color: #7d8794; font-size: .75rem; }
 .metric.alert b { color: #ff7b72; }
+.metric.vec b { font-size: 1rem; padding: .2rem 0; }
 
 .controls { display: flex; flex-wrap: wrap; gap: .8rem; padding: .6rem 1rem; align-items: center; }
 .controls .group { display: flex; gap: .4rem; align-items: center; padding-right: .8rem; border-right: 1px solid #2c333d; }

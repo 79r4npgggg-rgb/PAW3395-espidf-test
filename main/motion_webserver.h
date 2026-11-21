@@ -9,6 +9,7 @@ typedef struct {
     uint32_t sample_period_ms;   /* motion_logger read period */
     uint32_t samples_per_packet; /* nominal samples per WebSocket packet */
     bool synthetic;              /* motion_logger is generating test data */
+    bool imu;                    /* phase 6: stream imu_logger frames with protocol v2 */
 } motion_webserver_config_t;
 
 /**

@@ -194,7 +194,7 @@ Phase 5 so that they cannot disturb the sampling period.
 
 1. `idf.py menuconfig` -> `PAW3395 test firmware` -> `Test phase` ->
    `5 - Wireless real-time monitor (Wi-Fi SoftAP + WebSocket)`.
-   Settings are in the `Wireless monitor (phase 5)` submenu (table below).
+   Settings are in the `Wireless monitor (phases 5 and 6)` submenu (table below).
 2. `idf.py build flash monitor`. The UART log ends with
    `Join Wi-Fi 'PAW3395-MONITOR' and open http://192.168.4.1/`.
 3. Connect the PC to Wi-Fi `PAW3395-MONITOR` (default password
@@ -383,6 +383,195 @@ Suggested runs: stationary, slow straight, forward/reverse, slalom, full
 acceleration, hard stop and lateral slip. The CSV `x_raw`/`y_raw` columns are
 the same values as BLE 0003/0004 (0006/0007 minus 32768), so earlier BLE
 Insight CSV files can be compared directly.
+
+## 6. IMU monitor: PAW3395 + BMI270 (Wi-Fi + Chrome)
+
+Phase 6 is Phase 5 plus a Bosch BMI270 6-axis IMU (SparkFun Micro 6DoF IMU
+Breakout, SEN-22398) on I2C. The PAW3395 path is unchanged: same 10 ms sampler,
+same sample format, same page. Every BMI270 sample is streamed and recorded
+next to it on the same ESP32 clock. This stage covers the IMU alone. Yaw
+angle, road-frame conversion and the trajectory are later stages. Phases 1-5
+are unchanged, and Phase 6 starts no microSD or BLE.
+
+### Wiring
+
+The IMU plugs into the Qwiic/STEMMA QT connector of the Adafruit Terminal
+Block BFF with a Qwiic cable.
+
+| BMI270 board | BFF / XIAO ESP32-S3 |
+| --- | --- |
+| SDA | D4 = GPIO5 |
+| SCL | D5 = GPIO6 |
+| 3V3 | 3V3 |
+| GND | GND |
+| INT | not connected (the FIFO is polled) |
+
+The BFF has no I2C pull-ups. The SparkFun board's pull-up jumper must stay
+closed, which is the default. The ESP32 internal pull-ups are also enabled.
+The address is 0x68 by default, or 0x69 when the ADR jumper is changed. These
+pins do not overlap the PAW3395 SPI pins, and the firmware refuses to start the
+IMU if they are configured to overlap.
+
+### Build and use
+
+1. `idf.py menuconfig` -> `PAW3395 test firmware` -> `Test phase` ->
+   `6 - IMU monitor (PAW3395 + BMI270, Wi-Fi SoftAP + WebSocket)`.
+   The Wi-Fi settings are shared with Phase 5. The IMU settings are in
+   `BMI270 IMU (phase 6)`.
+2. `idf.py build flash monitor`. While the IMU runs, the UART log shows one
+   line per second:
+   `imu: 100.0 Hz | acc[g] X=+0.002 Y=-0.004 Z=-1.001 | gyro[dps] X=+0.06 Y=-0.12 Z=+0.18 | max 2 frames/tick, read max 640 us | errors 0, lost 0, saturated 0`
+3. Open the page the same way as in Phase 5. The IMU charts, IMU metrics and IMU
+   diagnostics appear automatically.
+
+If the BMI270 does not answer, the log says so, the page shows `IMU: 未検出`,
+and the PAW3395 monitor keeps running. The IMU is not essential.
+
+| menuconfig option | Default | Meaning |
+| --- | --- | --- |
+| I2C SDA / SCL GPIO | 5 / 6 | BFF STEMMA QT port (D4/D5) |
+| BMI270 I2C address | 0x68 | 0x69 with the ADR jumper changed |
+| I2C clock (Hz) | 400000 | Fast mode |
+| Output data rate | 100 Hz | 100 or 200 Hz; accelerometer and gyroscope both |
+| Accelerometer range | +/-8 g | 4096 LSB/g |
+| Gyroscope range | +/-2000 deg/s | 16.4 LSB/(deg/s) |
+| BMI270 axis pointing forward / right / down | `+X` / `-Y` / `-Z` | Mounting: which signed BMI270 axis is vehicle X, Y, Z |
+| IMU frames kept on the ESP32 | 2048 | Resume history (20 s at 100 Hz) |
+
+The synthetic test-data option in the wireless menu also replaces the BMI270
+with generated frames: +1 g on the sensor Z axis, flagged as synthetic.
+
+### Axes and units
+
+The vehicle frame is SAE: **X forward, Y right, Z down**. A positive rotation
+follows the right-hand rule about each axis, so a positive yaw (gyro Z) is a
+clockwise turn seen from above, which is a right turn. At rest the
+accelerometer reads **Z = -1 g**: it measures the reaction to gravity, which
+points up.
+
+Raw BMI270 values are kept in the sensor frame. Only the display, the
+`accel_*_g`/`gyro_*_dps` CSV columns and the firmware log convert them, as
+`vehicle axis = sign x BMI270 axis` using the three menuconfig strings. The
+defaults (`+X -Y -Z`) assume the board lies flat, component side up, with the
+BMI270's +X axis pointing forward. The mapping must be right-handed. A mirrored
+setting is accepted but reported as a warning on the page.
+
+Confirm the mapping on the car before relying on signs:
+
+| Action | Expected (vehicle frame) |
+| --- | --- |
+| Car level and still | accel Z about -1 g, X and Y about 0 |
+| Nose down (front lower) | accel X becomes negative (toward -1 g at 90 deg) |
+| Right side down | accel Y becomes negative |
+| Turn right on the spot (clockwise from above) | gyro Z positive |
+| Roll right side down | gyro X positive |
+| Pitch nose up | gyro Y positive |
+
+If an axis is wrong, change the three strings rather than the code.
+
+### Timing and synchronization
+
+- The BMI270 FIFO (header mode, accelerometer + gyroscope + sensortime) is read
+  by the PAW3395 sampler right after each 10 ms PAW3395 read, on the same task.
+  No extra task, I2C bus sharing or locking is involved. One read takes about
+  0.5 ms at 400 kHz and is limited to 16 frames per tick.
+- Each IMU frame gets a timestamp on the PAW3395 clock (`esp_timer` us). The
+  timestamp comes from the BMI270 sensortime counter, 39.0625 us per LSB, mapped
+  to ESP32 time with a slowly adapting offset and rate. The I2C read time
+  therefore does not appear as jitter. Frames without a usable sensortime are
+  flagged as estimated.
+- Each IMU frame also records the PAW3395 sequence of the tick that read it.
+  Because the two clocks differ slightly, a tick normally carries one frame and
+  occasionally 0 or 2.
+- IMU frame sequence numbers are contiguous on the ESP32. Samples lost inside
+  the IMU path (FIFO overflow, I2C errors) are reported as `lost_before` on the
+  next frame. Transport losses show up as sequence gaps, the same as for
+  PAW3395 samples. Both kinds are counted separately on the page and in the CSV.
+
+### Page additions
+
+- Header chip `IMU`: running, test data, range saturated, no data, or not
+  detected.
+- Dashboard: IMU rate (including lost frames) with losses split into transport
+  and sensor, and the latest acceleration and angular rate in the vehicle frame.
+- Charts: acceleration X/Y/Z [g] and angular rate X/Y/Z [deg/s] on the same
+  time axis as the PAW3395 charts.
+- Diagnostics: IMU rate and maximum frames per tick, longest I2C read, read
+  errors, lost and saturated frames, estimated time stamps, resyncs, partial
+  frames, parse errors, the measured BMI270 clock against nominal in ppm, and
+  backlog and ring losses.
+
+### CSV (format version 2)
+
+Phase 6 recordings add metadata lines and 20 columns after the 11 PAW3395
+columns. Phase 5 recordings are unchanged (format version 1).
+
+- New metadata: IMU chip, address, ODR, ranges, LSB scales, body axes, frame
+  count, transport and sensor losses, and IMU rate.
+- Rows: there is one row per PAW3395 sample, and it carries the last IMU frame
+  read in the same tick.
+- Extra frames get their own rows with empty PAW3395 columns. This covers the
+  occasional second frame in a tick, and frames from ticks whose PAW3395 sample
+  was not received.
+- A tick with no IMU frame leaves the IMU columns empty and has `imu_in_tick` = 0.
+- Every recorded IMU frame appears exactly once, in order.
+
+| Column | Meaning |
+| --- | --- |
+| imu_sequence | IMU frame sequence since boot |
+| imu_timestamp_us | sample time on the ESP32 clock (same as `timestamp_us`) |
+| imu_elapsed_ms | time since the first recorded PAW3395 sample (may be negative) |
+| imu_tick_sequence | PAW3395 `sequence` of the tick that read the frame |
+| imu_sensortime | BMI270 sensortime of the sample (39.0625 us/LSB) |
+| acc_x_raw ... gyr_z_raw | BMI270 sensor-frame raw LSB |
+| accel_x_g, accel_y_g, accel_z_g | vehicle-frame acceleration [g] |
+| gyro_x_dps, gyro_y_dps, gyro_z_dps | vehicle-frame angular rate [deg/s] |
+| imu_flags | bit 0 time estimated, bit 1 gap before, bit 2 synthetic, bit 3 accel saturated, bit 4 gyro saturated, bit 5 config change, bit 6 no time base yet |
+| imu_lost_before | BMI270 frames lost just before this frame |
+| imu_in_tick | IMU frames read in this PAW3395 tick (empty on IMU-only rows) |
+
+### WebSocket protocol v2
+
+The same as v1 with these differences:
+
+- `hello` has `"protocol":2` and an `imu` object: present, synthetic, chip id,
+  address, ODR, ranges, LSB scales, `body_axes`, `right_handed`, ring size and
+  next sequence.
+- `status` adds `imu_*` fields.
+- The browser resumes with `{"cmd":"stream","from":<seq>,"imu_from":<imu seq>}`.
+
+Header bytes 6 and 7 become the IMU frame size (32) and count (0-64). The
+PAW3395 sample count may now be 0. The IMU frames follow the PAW3395 samples:
+
+| Offset | Type | IMU frame field (32 bytes each) |
+| --- | --- | --- |
+| 0 | uint32 | IMU frame sequence |
+| 4 | uint32 | timestamp in us (low 32 bits, same clock as the samples) |
+| 8 | uint32 | PAW3395 sequence of the tick that read it |
+| 12 | uint32 | BMI270 sensortime (0 if unknown) |
+| 16 | int16[3] | accelerometer X, Y, Z raw (sensor frame) |
+| 22 | int16[3] | gyroscope X, Y, Z raw (sensor frame) |
+| 28 | uint8 | flags |
+| 29 | uint8 | reserved |
+| 30 | uint16 | frames lost just before this one |
+
+To test without hardware, run `python tools/mock_device.py --port 8080 --imu`.
+Add `--imu-lose-every N` to drop 3 "sensor" frames every N frames and
+`--imu-ppm P` to change the simulated clock error. The default of 3000 ppm
+makes some ticks carry 0 or 2 frames.
+
+### Driver notes
+
+- `main/bmi270.c` is a small driver on the ESP-IDF `i2c_master` API. It does a
+  soft reset, checks the chip id (0x24), uploads the 8 KB Bosch configuration
+  file in 256-byte bursts and waits for initialization status 1. It then
+  configures ODR/range in performance mode, the header-mode FIFO with
+  sensortime, and parses FIFO frames.
+- `main/bmi270_config.c` is the configuration array from Bosch
+  `BMI270_SensorAPI` v2.86.1 (BSD-3-Clause; the license text is in the file).
+- `main/imu_logger.c` handles the per-tick FIFO poll, timestamp
+  reconstruction, the frame ring buffer, statistics and the vehicle-axis
+  mapping.
 
 ## Design notes
 

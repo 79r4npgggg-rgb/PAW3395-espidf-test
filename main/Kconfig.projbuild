@@ -33,6 +33,16 @@ config PAW3395_TEST_PHASE_WIFI_MONITOR
         access point and WebSocket.  microSD logging and BLE are not started
         in this phase so that they cannot disturb the sampling period.
 
+config PAW3395_TEST_PHASE_IMU_MONITOR
+    bool "6 - IMU monitor (PAW3395 + BMI270, Wi-Fi SoftAP + WebSocket)"
+    select HTTPD_WS_SUPPORT
+    help
+        Phase 5 plus a Bosch BMI270 IMU on I2C.  The sampling task reads the
+        PAW3395 and the BMI270 FIFO every period and streams both to the
+        browser (WebSocket protocol v2), where they can be saved as CSV.
+        microSD and BLE are not started.  If the BMI270 does not respond, the
+        PAW3395 part keeps running and the page shows the IMU as absent.
+
 endchoice
 
 config PAW3395_SAMPLE_PERIOD_MS
@@ -87,8 +97,8 @@ config PAW3395_BLE_DEVICE_NAME
     help
         Name shown by nRF Connect while the logger is advertising.
 
-menu "Wireless monitor (phase 5)"
-    depends on PAW3395_TEST_PHASE_WIFI_MONITOR
+menu "Wireless monitor (phases 5 and 6)"
+    depends on PAW3395_TEST_PHASE_WIFI_MONITOR || PAW3395_TEST_PHASE_IMU_MONITOR
 
 config PAW3395_MONITOR_AP_SSID
     string "Wi-Fi access point SSID"
@@ -158,6 +168,114 @@ config PAW3395_MONITOR_SYNTHETIC_DATA
         For checking Wi-Fi, WebSocket and the browser without moving the
         sensor.  The page shows TEST DATA and every sample carries the
         synthetic flag.  The PAW3395 identity check still runs at boot.
+        In phase 6 the BMI270 frames are generated too (the BMI270 need not
+        be connected).
+
+endmenu
+
+menu "BMI270 IMU (phase 6)"
+    depends on PAW3395_TEST_PHASE_IMU_MONITOR
+
+config PAW3395_IMU_SDA_GPIO
+    int "I2C SDA GPIO"
+    range 0 48
+    default 5
+    help
+        XIAO ESP32-S3 D4 / GPIO5: the SDA pin of the STEMMA QT port on the
+        Adafruit Terminal Block BFF.
+
+config PAW3395_IMU_SCL_GPIO
+    int "I2C SCL GPIO"
+    range 0 48
+    default 6
+    help
+        XIAO ESP32-S3 D5 / GPIO6: the SCL pin of the STEMMA QT port on the
+        Adafruit Terminal Block BFF.
+
+config PAW3395_IMU_I2C_ADDRESS
+    hex "BMI270 I2C address"
+    range 0x68 0x69
+    default 0x68
+    help
+        0x68 is the SparkFun SEN-22398 default; 0x69 after changing its
+        address jumper.
+
+config PAW3395_IMU_I2C_HZ
+    int "I2C clock (Hz)"
+    range 100000 1000000
+    default 400000
+
+choice PAW3395_IMU_ODR
+    prompt "Output data rate"
+    default PAW3395_IMU_ODR_100HZ
+    help
+        Accelerometer and gyroscope output rate.  The FIFO keeps every
+        sample, so the rate does not have to match the sampling period.
+
+config PAW3395_IMU_ODR_100HZ
+    bool "100 Hz"
+
+config PAW3395_IMU_ODR_200HZ
+    bool "200 Hz"
+
+endchoice
+
+choice PAW3395_IMU_ACC_RANGE
+    prompt "Accelerometer range"
+    default PAW3395_IMU_ACC_RANGE_8G
+
+config PAW3395_IMU_ACC_RANGE_2G
+    bool "+/-2 g"
+config PAW3395_IMU_ACC_RANGE_4G
+    bool "+/-4 g"
+config PAW3395_IMU_ACC_RANGE_8G
+    bool "+/-8 g"
+config PAW3395_IMU_ACC_RANGE_16G
+    bool "+/-16 g"
+
+endchoice
+
+choice PAW3395_IMU_GYR_RANGE
+    prompt "Gyroscope range"
+    default PAW3395_IMU_GYR_RANGE_2000
+
+config PAW3395_IMU_GYR_RANGE_125
+    bool "+/-125 deg/s"
+config PAW3395_IMU_GYR_RANGE_250
+    bool "+/-250 deg/s"
+config PAW3395_IMU_GYR_RANGE_500
+    bool "+/-500 deg/s"
+config PAW3395_IMU_GYR_RANGE_1000
+    bool "+/-1000 deg/s"
+config PAW3395_IMU_GYR_RANGE_2000
+    bool "+/-2000 deg/s"
+
+endchoice
+
+config PAW3395_IMU_BODY_X
+    string "BMI270 axis pointing forward (vehicle +X)"
+    default "+X"
+    help
+        Vehicle frame (SAE): X forward, Y right, Z down.  Enter the BMI270
+        axis, with sign, that points forward: one of +X -X +Y -Y +Z -Z.
+        The defaults assume the board lies face up with its X axis forward.
+        Determine the real mapping with the tilt test in README.
+
+config PAW3395_IMU_BODY_Y
+    string "BMI270 axis pointing right (vehicle +Y)"
+    default "-Y"
+
+config PAW3395_IMU_BODY_Z
+    string "BMI270 axis pointing down (vehicle +Z)"
+    default "-Z"
+
+config PAW3395_IMU_RING_SAMPLES
+    int "IMU frames kept on the ESP32"
+    range 256 8192
+    default 2048
+    help
+        Rounded up to a power of two; 32 bytes each in internal RAM.  Use the
+        same history as the PAW3395 samples so a reconnect resumes both.
 
 endmenu
 

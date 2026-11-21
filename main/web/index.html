@@ -12,6 +12,7 @@
   <div class="chip" id="chipEsp" title="HTTP/WebSocket で ESP32 に到達できるか">ESP32: 確認中…</div>
   <div class="chip" id="chipWs">WebSocket: 未接続</div>
   <div class="chip" id="chipSensor" title="直近のサンプルの状態">センサ: -</div>
+  <div class="chip imu-only hidden" id="chipImu" title="BMI270 の状態">IMU: -</div>
   <div class="chip hidden bad" id="chipSynthetic" title="ESP32 が生成したテストデータです（センサ値ではありません）">TEST DATA</div>
   <div class="chip hidden rec" id="chipRec">● REC</div>
 </header>
@@ -24,6 +25,9 @@
   <div class="metric"><span>X（前後）</span><b id="mX">-</b><small id="mXUnit">counts/サンプル</small></div>
   <div class="metric"><span>Y（左右）</span><b id="mY">-</b><small id="mYUnit">counts/サンプル</small></div>
   <div class="metric"><span>Wi-Fi</span><b id="mRssi">-</b><small id="mStations">ESP32 側 RSSI</small></div>
+  <div class="metric imu-only hidden"><span>IMU 取得周波数</span><b id="mImuHz">-</b><small id="mImuNote">ESP32 時刻基準</small></div>
+  <div class="metric vec imu-only hidden"><span>加速度 X / Y / Z</span><b id="mAcc">-</b><small>g（車体座標）</small></div>
+  <div class="metric vec imu-only hidden"><span>角速度 X / Y / Z</span><b id="mGyr">-</b><small>°/s（車体座標）</small></div>
   <div class="metric"><span>記録時間</span><b id="mRecTime">-</b><small id="mRecInfo">未記録</small></div>
 </section>
 
@@ -61,6 +65,8 @@
     <section class="panel chart"><canvas id="cvX"></canvas></section>
     <section class="panel chart"><canvas id="cvY"></canvas></section>
     <section class="panel chart"><canvas id="cvSqual"></canvas></section>
+    <section class="panel chart imu-only hidden"><canvas id="cvAcc"></canvas></section>
+    <section class="panel chart imu-only hidden"><canvas id="cvGyr"></canvas></section>
   </div>
   <div class="side">
     <section class="panel">
@@ -119,6 +125,12 @@
         <tr><th>未送信 / リング上書き欠落</th><td id="dBacklog">-</td></tr>
         <tr><th>送信パケット / 送信失敗</th><td id="dSent">-</td></tr>
         <tr><th>空きヒープ（最小）</th><td id="dHeap">-</td></tr>
+        <tr class="imu-only hidden"><th>IMU 周波数 / 1 周期の最大フレーム</th><td id="dImuRate">-</td></tr>
+        <tr class="imu-only hidden"><th>IMU I2C 読出し時間（最大）</th><td id="dImuRead">-</td></tr>
+        <tr class="imu-only hidden"><th>IMU 読出しエラー / 欠落 / 飽和</th><td id="dImuErr">-</td></tr>
+        <tr class="imu-only hidden"><th>IMU 時刻推定 / 再同期 / 不完全 / 解析エラー</th><td id="dImuTime">-</td></tr>
+        <tr class="imu-only hidden"><th>IMU 時計（sensortime 1 LSB）</th><td id="dImuClock">-</td></tr>
+        <tr class="imu-only hidden"><th>IMU 未送信 / リング上書き欠落</th><td id="dImuBacklog">-</td></tr>
       </table>
     </section>
 

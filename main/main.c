@@ -7,6 +7,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "imu_logger.h"
 #include "motion_ble.h"
 #include "motion_logger.h"
 #include "motion_webserver.h"
@@ -126,6 +127,93 @@ void app_main(void)
     };
     ESP_ERROR_CHECK(motion_webserver_start(&web_config));
     wait_forever();
+#elif CONFIG_PAW3395_TEST_PHASE_IMU_MONITOR
+    ESP_LOGI(TAG, "SPI probe passed; starting the PAW3395 + BMI270 IMU monitor.");
+    ESP_ERROR_CHECK(paw3395_power_up(&sensor));
+
+    const imu_logger_config_t imu_config = {
+        .bmi270 = {
+            .sda_gpio = CONFIG_PAW3395_IMU_SDA_GPIO,
+            .scl_gpio = CONFIG_PAW3395_IMU_SCL_GPIO,
+            .address = CONFIG_PAW3395_IMU_I2C_ADDRESS,
+            .scl_hz = CONFIG_PAW3395_IMU_I2C_HZ,
+#if CONFIG_PAW3395_IMU_ODR_200HZ
+            .odr = BMI270_ODR_200HZ,
+#else
+            .odr = BMI270_ODR_100HZ,
+#endif
+#if CONFIG_PAW3395_IMU_ACC_RANGE_2G
+            .acc_range = BMI270_ACC_RANGE_2G,
+#elif CONFIG_PAW3395_IMU_ACC_RANGE_4G
+            .acc_range = BMI270_ACC_RANGE_4G,
+#elif CONFIG_PAW3395_IMU_ACC_RANGE_16G
+            .acc_range = BMI270_ACC_RANGE_16G,
+#else
+            .acc_range = BMI270_ACC_RANGE_8G,
+#endif
+#if CONFIG_PAW3395_IMU_GYR_RANGE_125
+            .gyr_range = BMI270_GYR_RANGE_125,
+#elif CONFIG_PAW3395_IMU_GYR_RANGE_250
+            .gyr_range = BMI270_GYR_RANGE_250,
+#elif CONFIG_PAW3395_IMU_GYR_RANGE_500
+            .gyr_range = BMI270_GYR_RANGE_500,
+#elif CONFIG_PAW3395_IMU_GYR_RANGE_1000
+            .gyr_range = BMI270_GYR_RANGE_1000,
+#else
+            .gyr_range = BMI270_GYR_RANGE_2000,
+#endif
+        },
+        .body_axes = {CONFIG_PAW3395_IMU_BODY_X, CONFIG_PAW3395_IMU_BODY_Y, CONFIG_PAW3395_IMU_BODY_Z},
+        .ring_samples = CONFIG_PAW3395_IMU_RING_SAMPLES,
+#if CONFIG_PAW3395_MONITOR_SYNTHETIC_DATA
+        .synthetic = true,
+#else
+        .synthetic = false,
+#endif
+    };
+    const int paw3395_pins[] = {
+        PAW3395_PIN_SCLK, PAW3395_PIN_MOSI, PAW3395_PIN_MISO, PAW3395_PIN_NCS, PAW3395_PIN_NRESET,
+    };
+    bool imu_pins_free = imu_config.bmi270.sda_gpio != imu_config.bmi270.scl_gpio;
+    for (size_t i = 0; i < sizeof(paw3395_pins) / sizeof(paw3395_pins[0]); ++i) {
+        if (paw3395_pins[i] == imu_config.bmi270.sda_gpio || paw3395_pins[i] == imu_config.bmi270.scl_gpio) {
+            imu_pins_free = false;
+        }
+    }
+    bool imu_ok = false;
+    if (!imu_pins_free) {
+        ESP_LOGE(TAG, "IMU I2C pins SDA=GPIO%d SCL=GPIO%d conflict with the PAW3395 wiring; IMU disabled",
+                 imu_config.bmi270.sda_gpio, imu_config.bmi270.scl_gpio);
+    } else {
+        imu_ok = imu_logger_init(&imu_config) == ESP_OK;
+    }
+
+    /* The sampling task reads the PAW3395 and then drains the BMI270 FIFO every period. */
+    const motion_logger_config_t logger_config = {
+        .period_ms = CONFIG_PAW3395_MONITOR_SAMPLE_PERIOD_MS,
+        .ring_samples = CONFIG_PAW3395_MONITOR_RING_SAMPLES,
+#if CONFIG_PAW3395_MONITOR_SYNTHETIC_DATA
+        .synthetic = true,
+#else
+        .synthetic = false,
+#endif
+        .tick_hook = imu_ok ? imu_logger_poll : NULL,
+    };
+    ESP_ERROR_CHECK(motion_logger_start(&sensor, &logger_config));
+    ESP_ERROR_CHECK(motion_wifi_start());
+    const motion_webserver_config_t web_config = {
+        .sample_period_ms = logger_config.period_ms,
+        .samples_per_packet = CONFIG_PAW3395_MONITOR_SAMPLES_PER_PACKET,
+        .synthetic = logger_config.synthetic,
+        .imu = true,
+    };
+    ESP_ERROR_CHECK(motion_webserver_start(&web_config));
+
+    /* Serial check of the IMU: one summary line per second. */
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        imu_logger_log_summary();
+    }
 #else
 #error "Select a PAW3395 test phase in menuconfig"
 #endif

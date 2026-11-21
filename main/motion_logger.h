@@ -32,6 +32,9 @@ typedef struct {
     uint32_t period_ms;   /* scheduled read period */
     size_t ring_samples;  /* history kept for the sender and for reconnects */
     bool synthetic;       /* generate test data instead of reading PAW3395 */
+    /* Optional: called in the sampling task right after each PAW3395 sample is
+     * stored, with that sample's sequence (phase 6 reads the BMI270 here). */
+    void (*tick_hook)(uint32_t sequence);
 } motion_logger_config_t;
 
 typedef struct {

@@ -12,6 +12,8 @@
 /* Above lwIP (18) and the HTTP server (5); Wi-Fi itself runs on core 0. */
 #define SAMPLER_TASK_PRIORITY 20
 #define SAMPLER_TASK_STACK    4096
+/* A tick hook (phase 6) runs I2C transfers in this task. */
+#define SAMPLER_TASK_STACK_WITH_HOOK 6144
 #if CONFIG_FREERTOS_UNICORE
 #define SAMPLER_TASK_CORE 0
 #else
@@ -142,6 +144,9 @@ static void sampler_task(void *arg)
         s_stats.read_errors = read_errors;
         s_stats.late_reads = late_reads;
         portEXIT_CRITICAL(&s_lock);
+        if (s_config.tick_hook != NULL) {
+            s_config.tick_hook(sequence);
+        }
         ++sequence;
     }
 }
@@ -175,7 +180,8 @@ esp_err_t motion_logger_start(paw3395_t *sensor, const motion_logger_config_t *c
     s_config = *config;
     s_started = true;
 
-    if (xTaskCreatePinnedToCore(sampler_task, "paw_sampler", SAMPLER_TASK_STACK, NULL,
+    if (xTaskCreatePinnedToCore(sampler_task, "paw_sampler",
+                                config->tick_hook != NULL ? SAMPLER_TASK_STACK_WITH_HOOK : SAMPLER_TASK_STACK, NULL,
                                 SAMPLER_TASK_PRIORITY, NULL, SAMPLER_TASK_CORE) != pdPASS) {
         heap_caps_free(s_ring);
         s_ring = NULL;

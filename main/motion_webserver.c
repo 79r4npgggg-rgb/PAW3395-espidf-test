@@ -17,15 +17,16 @@
 #include "lwip/sockets.h"
 #include "sdkconfig.h"
 
+#include "imu_logger.h"
 #include "motion_logger.h"
 #include "motion_protocol.h"
 #include "motion_wifi.h"
 
-#if CONFIG_PAW3395_TEST_PHASE_WIFI_MONITOR && !CONFIG_HTTPD_WS_SUPPORT
-#error "Phase 5 needs CONFIG_HTTPD_WS_SUPPORT (selected automatically by the phase 5 menu entry)"
+#if (CONFIG_PAW3395_TEST_PHASE_WIFI_MONITOR || CONFIG_PAW3395_TEST_PHASE_IMU_MONITOR) && !CONFIG_HTTPD_WS_SUPPORT
+#error "Phases 5 and 6 need CONFIG_HTTPD_WS_SUPPORT (selected automatically by their menu entries)"
 #endif
 
-/* All sources compile in every phase; WebSocket support is enabled only by phase 5. */
+/* All sources compile in every phase; WebSocket support is enabled only by phases 5 and 6. */
 #if CONFIG_HTTPD_WS_SUPPORT
 
 #define SENDER_TASK_PRIORITY 5
@@ -66,6 +67,8 @@ typedef struct {
     uint32_t generation;
     stream_request_t request;
     uint32_t request_from;
+    bool request_imu_from_valid;
+    uint32_t request_imu_from;
 } ws_client_t;
 
 static httpd_handle_t s_server;
@@ -102,6 +105,25 @@ static esp_err_t static_file_handler(httpd_req_t *request)
     return httpd_resp_send(request, (const char *)file->start, file->end - file->start);
 }
 
+/* The IMU code is linked only into phase 6; other phases keep protocol v1 without it.
+ * A macro (not a function) so that the constant-false branches fold away at any -O level. */
+#if CONFIG_PAW3395_TEST_PHASE_IMU_MONITOR
+#define IMU_BUILD 1
+#else
+#define IMU_BUILD 0
+#endif
+#define imu_enabled() (IMU_BUILD && s_config.imu)
+
+static int protocol_version(void)
+{
+    return imu_enabled() ? MOTION_PROTOCOL_VERSION_IMU : MOTION_PROTOCOL_VERSION;
+}
+
+static const char *firmware_name(void)
+{
+    return imu_enabled() ? "paw3395-imu-monitor" : "paw3395-wifi-monitor";
+}
+
 static esp_err_t info_handler(httpd_req_t *request)
 {
     int stations = 0;
@@ -111,10 +133,10 @@ static esp_err_t info_handler(httpd_req_t *request)
     char body[512];
     const int length = snprintf(
         body, sizeof(body),
-        "{\"firmware\":\"paw3395-wifi-monitor\",\"protocol\":%d,\"boot_id\":\"%08" PRIx32 "\","
+        "{\"firmware\":\"%s\",\"protocol\":%d,\"boot_id\":\"%08" PRIx32 "\","
         "\"uptime_ms\":%" PRIu64 ",\"ssid\":\"%s\",\"ip\":\"%s\",\"stations\":%d,\"rssi_dbm\":%d,"
         "\"period_us\":%" PRIu32 ",\"synthetic\":%s}",
-        MOTION_PROTOCOL_VERSION, s_boot_id, (uint64_t)esp_timer_get_time() / 1000U,
+        firmware_name(), protocol_version(), s_boot_id, (uint64_t)esp_timer_get_time() / 1000U,
         s_ssid_json, motion_wifi_ip(), stations, rssi,
         s_config.sample_period_ms * 1000U, s_config.synthetic ? "true" : "false");
     if (length < 0 || length >= (int)sizeof(body)) {
@@ -139,6 +161,8 @@ static void handle_command(int fd, const char *text)
     }
     stream_request_t request = STREAM_REQUEST_LIVE;
     uint32_t from = 0;
+    bool imu_from_valid = false;
+    uint32_t imu_from = 0;
     const char *from_text = strstr(text, "\"from\":");
     if (from_text != NULL) {
         char *end = NULL;
@@ -148,11 +172,22 @@ static void handle_command(int fd, const char *text)
             from = (uint32_t)value;
         }
     }
+    const char *imu_text = strstr(text, "\"imu_from\":");
+    if (imu_text != NULL) {
+        char *end = NULL;
+        const unsigned long value = strtoul(imu_text + 11, &end, 10);
+        if (end != imu_text + 11) {
+            imu_from_valid = true;
+            imu_from = (uint32_t)value;
+        }
+    }
 
     portENTER_CRITICAL(&s_client_lock);
     if (s_client.fd == fd) {
         s_client.request = request;
         s_client.request_from = from;
+        s_client.request_imu_from_valid = imu_from_valid;
+        s_client.request_imu_from = imu_from;
     }
     portEXIT_CRITICAL(&s_client_lock);
 }
@@ -283,19 +318,41 @@ static esp_err_t send_ws(const ws_target_t *target, httpd_ws_type_t type, const 
     return run_ws_job(target, false, type, data, length);
 }
 
+static void format_imu_hello(char *out, size_t capacity)
+{
+    out[0] = '\0';
+    if (!imu_enabled()) {
+        return;
+    }
+    imu_logger_info_t info;
+    imu_logger_get_info(&info);
+    snprintf(out, capacity,
+             ",\"imu\":{\"present\":%s,\"synthetic\":%s,\"chip_id\":%u,\"address\":%u,\"odr_hz\":%" PRIu32 ","
+             "\"acc_range_g\":%" PRIu32 ",\"gyr_range_dps\":%" PRIu32 ",\"acc_lsb_per_g\":%.1f,"
+             "\"gyr_lsb_per_dps\":%.1f,\"body_axes\":[\"%s\",\"%s\",\"%s\"],\"right_handed\":%s,"
+             "\"ring_samples\":%" PRIu32 ",\"next_seq\":%" PRIu32 "}",
+             info.present ? "true" : "false", info.synthetic ? "true" : "false",
+             (unsigned int)info.chip_id, (unsigned int)info.address, info.odr_hz, info.acc_range_g,
+             info.gyr_range_dps, (double)info.acc_lsb_per_g, (double)info.gyr_lsb_per_dps,
+             info.body_axes[0], info.body_axes[1], info.body_axes[2],
+             info.axes_right_handed ? "true" : "false", info.ring_samples, imu_logger_next_sequence());
+}
+
 static esp_err_t send_hello(const ws_target_t *target)
 {
     motion_logger_stats_t stats;
     motion_logger_get_stats(&stats);
-    char json[512];
+    char imu[400];
+    format_imu_hello(imu, sizeof(imu));
+    char json[896];
     const int length = snprintf(
         json, sizeof(json),
-        "{\"type\":\"hello\",\"protocol\":%d,\"firmware\":\"paw3395-wifi-monitor\","
+        "{\"type\":\"hello\",\"protocol\":%d,\"firmware\":\"%s\","
         "\"boot_id\":\"%08" PRIx32 "\",\"period_us\":%" PRIu32 ",\"packet_samples\":%" PRIu32 ","
-        "\"ring_samples\":%" PRIu32 ",\"synthetic\":%s,\"next_seq\":%" PRIu32 ",\"ssid\":\"%s\"}",
-        MOTION_PROTOCOL_VERSION, s_boot_id, s_config.sample_period_ms * 1000U,
+        "\"ring_samples\":%" PRIu32 ",\"synthetic\":%s,\"next_seq\":%" PRIu32 ",\"ssid\":\"%s\"%s}",
+        protocol_version(), firmware_name(), s_boot_id, s_config.sample_period_ms * 1000U,
         s_config.samples_per_packet, stats.ring_samples, s_config.synthetic ? "true" : "false",
-        stats.next_sequence, s_ssid_json);
+        stats.next_sequence, s_ssid_json, imu);
     if (length < 0 || length >= (int)sizeof(json)) {
         return ESP_ERR_INVALID_SIZE;
     }
@@ -307,7 +364,31 @@ typedef struct {
     uint32_t send_failures;
     uint32_t ring_lost;
     uint32_t backlog;
+    uint32_t imu_ring_lost;
+    uint32_t imu_backlog;
 } session_counters_t;
+
+static void format_imu_status(char *out, size_t capacity, const session_counters_t *session)
+{
+    out[0] = '\0';
+    if (!imu_enabled()) {
+        return;
+    }
+    imu_logger_stats_t imu;
+    imu_logger_get_stats(&imu);
+    snprintf(out, capacity,
+             ",\"imu_present\":%s,\"imu_next_seq\":%" PRIu32 ",\"imu_window_frames\":%" PRIu32 ","
+             "\"imu_window_us\":%" PRIu32 ",\"imu_window_polls\":%" PRIu32 ",\"imu_max_per_poll\":%" PRIu32 ","
+             "\"imu_max_read_us\":%" PRIu32 ",\"imu_read_errors\":%" PRIu32 ",\"imu_lost\":%" PRIu32 ","
+             "\"imu_estimated\":%" PRIu32 ",\"imu_resyncs\":%" PRIu32 ",\"imu_partial\":%" PRIu32 ","
+             "\"imu_parse_errors\":%" PRIu32 ",\"imu_saturated\":%" PRIu32 ",\"imu_tick_ns\":%.1f,"
+             "\"imu_backlog\":%" PRIu32 ",\"imu_ring_lost\":%" PRIu32,
+             imu_logger_present() ? "true" : "false", imu.next_sequence, imu.window_frames,
+             imu.window_us, imu.window_polls, imu.window_max_frames_per_poll, imu.window_max_read_us,
+             imu.read_errors, imu.skipped_frames, imu.estimated_frames, imu.resyncs, imu.partial_frames,
+             imu.parse_errors, imu.saturated_frames, (double)imu.tick_us * 1000.0,
+             session->imu_backlog, session->imu_ring_lost);
+}
 
 static esp_err_t send_status(const ws_target_t *target, const session_counters_t *session)
 {
@@ -316,8 +397,10 @@ static esp_err_t send_status(const ws_target_t *target, const session_counters_t
     int stations = 0;
     int rssi = 0;
     motion_wifi_get_link(&stations, &rssi);
+    char imu[512];
+    format_imu_status(imu, sizeof(imu), session);
 
-    char json[640];
+    char json[1200];
     const int length = snprintf(
         json, sizeof(json),
         "{\"type\":\"status\",\"boot_id\":\"%08" PRIx32 "\",\"uptime_ms\":%" PRIu64 ","
@@ -326,14 +409,14 @@ static esp_err_t send_status(const ws_target_t *target, const session_counters_t
         "\"max_read_us\":%" PRIu32 ",\"late_reads\":%" PRIu32 ",\"read_errors\":%" PRIu32 ","
         "\"backlog\":%" PRIu32 ",\"ring_lost\":%" PRIu32 ",\"packets\":%" PRIu32 ","
         "\"send_failures\":%" PRIu32 ",\"stations\":%d,\"rssi_dbm\":%d,"
-        "\"free_heap\":%u,\"min_free_heap\":%u}",
+        "\"free_heap\":%u,\"min_free_heap\":%u%s}",
         s_boot_id, (uint64_t)esp_timer_get_time() / 1000U, stats.next_sequence,
         stats.window_samples, stats.window_us, stats.window_motion_samples,
         stats.window_min_period_us, stats.window_max_period_us, stats.window_max_read_us,
         stats.late_reads, stats.read_errors, session->backlog, session->ring_lost,
         session->packets, session->send_failures, stations, rssi,
         (unsigned int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-        (unsigned int)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+        (unsigned int)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL), imu);
     if (length < 0 || length >= (int)sizeof(json)) {
         return ESP_ERR_INVALID_SIZE;
     }
@@ -349,8 +432,9 @@ static void drop_client(const ws_target_t *target, const char *reason, esp_err_t
 static void sender_task(void *arg)
 {
     (void)arg;
-    static uint8_t packet[MOTION_PROTOCOL_MAX_PACKET_SIZE];
+    static uint8_t packet[IMU_BUILD ? MOTION_PROTOCOL_MAX_IMU_PACKET_SIZE : MOTION_PROTOCOL_MAX_PACKET_SIZE];
     static motion_sample_t samples[MOTION_PROTOCOL_MAX_SAMPLES];
+    static imu_frame_t imu_frames[IMU_BUILD ? MOTION_PROTOCOL_MAX_IMU_FRAMES : 1];
     const uint32_t period_us = s_config.sample_period_ms * 1000U;
     const TickType_t interval = pdMS_TO_TICKS(s_config.sample_period_ms * s_config.samples_per_packet);
 
@@ -363,6 +447,7 @@ static void sender_task(void *arg)
     bool streaming = false;
     bool failed = false;
     uint32_t cursor = 0;
+    uint32_t imu_cursor = 0;
     uint32_t packet_sequence = 0;
     session_counters_t session = {0};
     int64_t next_status_us = 0;
@@ -403,10 +488,14 @@ static void sender_task(void *arg)
 
         if (client.request == STREAM_REQUEST_LIVE) {
             cursor = motion_logger_next_sequence();
+            imu_cursor = imu_enabled() ? imu_logger_next_sequence() : 0;
             streaming = true;
         } else if (client.request == STREAM_REQUEST_FROM) {
             /* motion_logger_read() clamps a stale or future cursor and reports skipped samples. */
             cursor = client.request_from;
+            imu_cursor = !imu_enabled()                ? 0
+                         : client.request_imu_from_valid ? client.request_imu_from
+                                                         : imu_logger_next_sequence();
             streaming = true;
         }
 
@@ -415,11 +504,18 @@ static void sender_task(void *arg)
                 uint32_t lost = 0;
                 const size_t count = motion_logger_read(&cursor, samples, MOTION_PROTOCOL_MAX_SAMPLES, &lost);
                 session.ring_lost += lost;
-                if (count == 0) {
+                size_t imu_count = 0;
+                if (imu_enabled()) {
+                    imu_count = imu_logger_read(&imu_cursor, imu_frames, MOTION_PROTOCOL_MAX_IMU_FRAMES, &lost);
+                    session.imu_ring_lost += lost;
+                }
+                if (count == 0 && imu_count == 0) {
                     break;
                 }
-                const size_t length = motion_protocol_encode(packet, sizeof(packet), packet_sequence,
-                                                             period_us, samples, count);
+                const size_t length = imu_enabled()
+                    ? motion_protocol_encode_imu(packet, sizeof(packet), packet_sequence, period_us,
+                                                 samples, count, imu_frames, imu_count)
+                    : motion_protocol_encode(packet, sizeof(packet), packet_sequence, period_us, samples, count);
                 const esp_err_t err = send_ws(&target, HTTPD_WS_TYPE_BINARY, packet, length);
                 if (err != ESP_OK) {
                     ++session.send_failures;
@@ -429,11 +525,14 @@ static void sender_task(void *arg)
                 }
                 ++packet_sequence;
                 ++session.packets;
-                if (count < MOTION_PROTOCOL_MAX_SAMPLES) {
+                if (count < MOTION_PROTOCOL_MAX_SAMPLES && imu_count < MOTION_PROTOCOL_MAX_IMU_FRAMES) {
                     break;
                 }
             }
             session.backlog = motion_logger_next_sequence() - cursor;
+            if (imu_enabled()) {
+                session.imu_backlog = imu_logger_next_sequence() - imu_cursor;
+            }
         }
 
         const int64_t now_us = esp_timer_get_time();
