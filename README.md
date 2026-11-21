@@ -389,9 +389,10 @@ Insight CSV files can be compared directly.
 Phase 6 is Phase 5 plus a Bosch BMI270 6-axis IMU (SparkFun Micro 6DoF IMU
 Breakout, SEN-22398) on I2C. The PAW3395 path is unchanged: same 10 ms sampler,
 same sample format, same page. Every BMI270 sample is streamed and recorded
-next to it on the same ESP32 clock. This stage covers the IMU alone. Yaw
-angle, road-frame conversion and the trajectory are later stages. Phases 1-5
-are unchanged, and Phase 6 starts no microSD or BLE.
+next to it on the same ESP32 clock. The ESP32 also computes the relative yaw
+angle (see [Yaw angle](#yaw-angle)). Road-frame conversion of the PAW3395
+motion and the trajectory are the next stage. Phases 1-5 are unchanged, and
+Phase 6 starts no microSD or BLE.
 
 ### Wiring
 
@@ -418,11 +419,15 @@ IMU if they are configured to overlap.
    `6 - IMU monitor (PAW3395 + BMI270, Wi-Fi SoftAP + WebSocket)`.
    The Wi-Fi settings are shared with Phase 5. The IMU settings are in
    `BMI270 IMU (phase 6)`.
-2. `idf.py build flash monitor`. While the IMU runs, the UART log shows one
-   line per second:
+2. `idf.py build flash monitor`. While the IMU runs, the UART log shows two
+   lines per second:
    `imu: 100.0 Hz | acc[g] X=+0.002 Y=-0.004 Z=-1.001 | gyro[dps] X=+0.06 Y=-0.12 Z=+0.18 | max 2 frames/tick, read max 640 us | errors 0, lost 0, saturated 0`
-3. Open the page the same way as in Phase 5. The IMU charts, IMU metrics and IMU
-   diagnostics appear automatically.
+   `nav: yaw   +0.00 deg (total +0.0) rate   +0.01 dps | roll  +0.3 pitch  -0.2 | bias z +0.180 dps, stationary, correcting | stops 1, gap ticks 0, resets 0`
+3. Open the page the same way as in Phase 5. The IMU and yaw charts, metrics
+   and diagnostics appear automatically.
+4. Keep the car still for about one second after power-on so that the gyro
+   offset is measured (`UNCALIBRATED` in the log and `ヨー: 未校正` on the
+   page until then).
 
 If the BMI270 does not answer, the log says so, the page shows `IMU: 未検出`,
 and the PAW3395 monitor keeps running. The IMU is not essential.
@@ -488,33 +493,129 @@ If an axis is wrong, change the three strings rather than the code.
   next frame. Transport losses show up as sequence gaps, the same as for
   PAW3395 samples. Both kinds are counted separately on the page and in the CSV.
 
+### Yaw angle
+
+The ESP32 computes the yaw in the same 10 ms task, right after the PAW3395 read
+and the BMI270 FIFO read (`main/yaw_estimator.c`, `main/nav_logger.c`). It
+keeps one yaw record per PAW3395 sample, with the same sequence number, so
+Wi-Fi losses never corrupt the yaw: a lost record is missing on the page and in
+the CSV, but the next one is right again. The raw PAW3395 samples and IMU
+frames are sent unchanged next to it.
+
+- **Definition.** `yaw = integral of (gyro Z - bias Z) dt`, using the vehicle-Z
+  rate and the trapezoid rule between consecutive BMI270 samples. It is 0 at
+  power-on and after each reset, positive for a clockwise (right) turn seen from
+  above, and unwrapped: two full right turns give +720 deg. The page and the CSV
+  also give it wrapped to (-180, 180]. It is relative, because the BMI270 has no
+  magnetometer. Each record holds the yaw at its PAW3395 sample time; the yaw of
+  the newest IMU frame is carried forward at the current rate, by up to 30 ms.
+- **No tilt compensation.** The yaw uses the gyro Z rate directly. Roll and
+  pitch from the accelerometer are disturbed by cornering and braking, and
+  feeding them into the yaw would make it worse on a flat floor.
+- **Stationary detection.** The car counts as stationary when, for 500 ms
+  without interruption, all of the following hold:
+  - The PAW3395 read succeeds with SQUAL >= 20 and |Delta_X|, |Delta_Y| <= 1
+    count. A lifted sensor (low SQUAL) does not count.
+  - Every IMU frame has | |a| - 1 g | < 0.05 g and a bias-corrected angular
+    rate below 2 deg/s.
+  - No IMU sample is lost.
+- **Drift correction.** While stationary, the yaw is held, and the rotation
+  integrated during the 500 ms detection window is taken back, because it was
+  only gyro offset. The gyro bias (X, Y, Z) is measured as the mean rate over the
+  stop. The first stop after power-on sets it directly. Later stops move it by
+  `T / (T + 2 s)` towards the new mean, where T is the length of the stop, so a
+  short or mistaken stop cannot ruin it. Driving straight with moving PAW3395
+  counts never updates the bias.
+- **Missing IMU data.** When BMI270 samples are lost (FIFO overflow, I2C error),
+  the missing interval is not integrated, the record is flagged, and a counter
+  increments. If only the time base jumped and no sample was lost, the interval
+  is integrated over one nominal sample period.
+- **Reset.** START and the `YAW 0` button send `{"cmd":"reset_yaw"}`. The ESP32
+  sets the yaw to 0 at its next tick and keeps the bias. `reset_count` in each
+  record increments, and the first record after the reset is flagged.
+- **Roll / pitch** are for reference only. They come from a complementary
+  filter with tau = 1 s; the accelerometer is used only while
+  | |a| - 1 g | < 0.1 g. Roll is positive with the right side down, pitch with
+  the nose up. Sustained cornering below about 0.45 g still tilts them, because
+  the magnitude of the acceleration hardly changes.
+
+| menuconfig option (`Yaw estimation (phase 6)`) | Default | Meaning |
+| --- | --- | --- |
+| Stationary: angular rate below (milli-deg/s) | 2000 | Raise if the yaw never gets calibrated |
+| Stationary: \| \|acceleration\| - 1 g \| below (milli-g) | 50 | |
+| Stationary: PAW3395 \|Delta\| at most (counts per read) | 1 | |
+| Stationary: PAW3395 SQUAL at least | 20 | |
+| Stationary: all conditions held for (ms) | 500 | |
+| Correct the gyro drift at every stop | yes | No = only the first stop after power-on |
+| Bias update time constant for later stops (ms) | 2000 | 0 = replace with the latest stop's mean |
+| Roll/pitch complementary filter time constant (ms) | 1000 | |
+| Roll/pitch: use the accelerometer only if \| \|a\| - 1 g \| below (milli-g) | 100 | |
+| Yaw records kept on the ESP32 | 1024 | 40 bytes each; about 10 s of resume history |
+
+Checks on the car:
+
+| Test | Expected |
+| --- | --- |
+| Power on, car still for 1 s | `ヨー: 未校正` changes to `停止中（ゼロ点補正）`; bias Z a fraction of 1 deg/s |
+| Car still for 10 minutes | yaw stays within a few tenths of a degree |
+| Turn 90 deg right on the spot (by hand, against a square), stop | yaw about +90 |
+| Turn 360 deg left, stop | yaw changes by about -360 |
+| Drive a closed loop back to the start heading | yaw returns to a multiple of 360 deg |
+| Drive straight for 10 s | yaw stays within about 1 deg |
+| YAW 0 / START | yaw jumps to 0 |
+
+A 90 deg turn that reads 88 or 92 deg points to a gyro scale error, not to a
+bias error. Collect such runs as CSV files for the next stage.
+
+### Testing the yaw estimate on a PC
+
+`test/host/test_yaw_estimator.c` checks `main/yaw_estimator.c` with a simulated
+car. The simulation covers start-up calibration, right and left turns, stops,
+lost IMU samples, a 10 s straight run, bias drift with the correction on and
+off, slow rolling, a lifted sensor, a reset during a stop, turns beyond 360 deg,
+a BMI270 clock 0.3 % fast or slow, and static tilts. Any C11 compiler works:
+
+~~~sh
+gcc -std=c11 -O2 -Wall -Wextra -I main test/host/test_yaw_estimator.c main/yaw_estimator.c -lm
+./a.out
+~~~
+
 ### Page additions
 
 - Header chip `IMU`: running, test data, range saturated, no data, or not
-  detected.
+  detected. Chip `ヨー`: uncalibrated, stopped (bias being corrected),
+  measuring, or no IMU.
 - Dashboard: IMU rate (including lost frames) with losses split into transport
-  and sensor, and the latest acceleration and angular rate in the vehicle frame.
-- Charts: acceleration X/Y/Z [g] and angular rate X/Y/Z [deg/s] on the same
-  time axis as the PAW3395 charts.
+  and sensor, the latest acceleration and angular rate in the vehicle frame,
+  the yaw (wrapped, plus unwrapped and rate), and the gyro-bias state.
+- Charts: acceleration X/Y/Z [g], angular rate X/Y/Z [deg/s], yaw [deg] and
+  roll/pitch [deg], all on the same time axis as the PAW3395 charts.
+- `YAW 0` button: sets the yaw to 0 on the ESP32. START does the same.
 - Diagnostics: IMU rate and maximum frames per tick, longest I2C read, read
   errors, lost and saturated frames, estimated time stamps, resyncs, partial
-  frames, parse errors, the measured BMI270 clock against nominal in ppm, and
-  backlog and ring losses.
+  frames, parse errors, the measured BMI270 clock against nominal in ppm, IMU
+  backlog and ring losses, gyro bias X/Y/Z, stops detected and time since the
+  last stop, IMU gap ticks and yaw resets, and yaw-record backlog and ring
+  losses.
 
-### CSV (format version 2)
+### CSV (format version 3)
 
-Phase 6 recordings add metadata lines and 20 columns after the 11 PAW3395
-columns. Phase 5 recordings are unchanged (format version 1).
+Phase 6 recordings add metadata lines and, after the 11 PAW3395 columns, 20 IMU
+columns and 10 yaw columns. Phase 5 recordings are unchanged (format version 1).
+Version 2 was the same without the yaw columns.
 
 - New metadata: IMU chip, address, ODR, ranges, LSB scales, body axes, frame
-  count, transport and sensor losses, and IMU rate.
+  count, transport and sensor losses, and IMU rate. Also the stationary
+  thresholds, the bias and tilt time constants, the yaw-record count, the
+  records lost in transport, and the records without a PAW3395 row.
 - Rows: there is one row per PAW3395 sample, and it carries the last IMU frame
-  read in the same tick.
-- Extra frames get their own rows with empty PAW3395 columns. This covers the
-  occasional second frame in a tick, and frames from ticks whose PAW3395 sample
-  was not received.
+  read in the same tick, together with the yaw record of that sample.
+- Extra frames get their own rows with empty PAW3395 and yaw columns. This
+  covers the occasional second frame in a tick, and frames from ticks whose
+  PAW3395 sample was not received.
 - A tick with no IMU frame leaves the IMU columns empty and has `imu_in_tick` = 0.
-- Every recorded IMU frame appears exactly once, in order.
+- Every recorded IMU frame appears exactly once, in order. Empty yaw columns on
+  a PAW3395 row mean that its yaw record was not received.
 
 | Column | Meaning |
 | --- | --- |
@@ -529,19 +630,40 @@ columns. Phase 5 recordings are unchanged (format version 1).
 | imu_flags | bit 0 time estimated, bit 1 gap before, bit 2 synthetic, bit 3 accel saturated, bit 4 gyro saturated, bit 5 config change, bit 6 no time base yet |
 | imu_lost_before | BMI270 frames lost just before this frame |
 | imu_in_tick | IMU frames read in this PAW3395 tick (empty on IMU-only rows) |
+| yaw_deg | yaw wrapped to (-180, 180] [deg], positive clockwise seen from above |
+| yaw_total_deg | yaw since the last reset, unwrapped [deg] |
+| yaw_rate_dps | bias-corrected vehicle-Z rate [deg/s] |
+| roll_deg, pitch_deg | reference only; right side down / nose up positive [deg] |
+| gyro_bias_z_dps | gyro Z bias in use [deg/s] |
+| nav_flags | bit 0 uncalibrated, bit 1 stationary (yaw held, bias updating), bit 2 stationary conditions met in this tick, bit 3 IMU gap (not integrated), bit 4 IMU stale, bit 5 no IMU, bit 6 first record after a reset, bit 7 gyro saturated, bit 8 roll/pitch from the gyro only, bit 9 PAW3395 read error or low SQUAL |
+| nav_reset_count | +1 per yaw reset (wraps at 256) |
+| nav_imu_sequence | newest IMU frame used for this record |
+| nav_imu_gaps | IMU gaps since the last reset |
 
-### WebSocket protocol v2
+### WebSocket protocol v3
 
 The same as v1 with these differences:
 
-- `hello` has `"protocol":2` and an `imu` object: present, synthetic, chip id,
-  address, ODR, ranges, LSB scales, `body_axes`, `right_handed`, ring size and
-  next sequence.
-- `status` adds `imu_*` fields.
-- The browser resumes with `{"cmd":"stream","from":<seq>,"imu_from":<imu seq>}`.
+- `hello` has `"protocol":3` and two extra objects. The `imu` object holds
+  present, synthetic, chip id, address, ODR, ranges, LSB scales, `body_axes`,
+  `right_handed`, ring size and next sequence. The `nav` object holds the
+  record size, ring size, next sequence and the yaw settings.
+- `status` adds `imu_*` and `nav_*` fields.
+- The browser resumes with
+  `{"cmd":"stream","from":<seq>,"imu_from":<imu seq>,"nav_from":<yaw seq>}`.
+- `{"cmd":"reset_yaw"}` sets the yaw to 0.
 
-Header bytes 6 and 7 become the IMU frame size (32) and count (0-64). The
-PAW3395 sample count may now be 0. The IMU frames follow the PAW3395 samples:
+The header is 20 bytes:
+
+- Bytes 6 and 7 are the IMU frame size (32) and count (0-64).
+- Bytes 16 and 17 are the yaw record size (40) and count (0-64).
+- Bytes 18-19 are reserved.
+- The PAW3395 sample count may now be 0.
+
+The IMU frames follow the PAW3395 samples, and the yaw records follow the IMU
+frames. Readers must step by the sizes in the header, because the next stage
+appends fields to the yaw record. Version 2, used by earlier phase 6 builds,
+had no yaw records and a 16-byte header; the page still reads it.
 
 | Offset | Type | IMU frame field (32 bytes each) |
 | --- | --- | --- |
@@ -555,10 +677,27 @@ PAW3395 sample count may now be 0. The IMU frames follow the PAW3395 samples:
 | 29 | uint8 | reserved |
 | 30 | uint16 | frames lost just before this one |
 
+| Offset | Type | Yaw record field (40 bytes each) |
+| --- | --- | --- |
+| 0 | uint32 | PAW3395 sample sequence (one record per sample) |
+| 4 | uint32 | timestamp in us (that sample's) |
+| 8 | uint32 | newest IMU frame sequence used |
+| 12 | float32 | yaw [deg], unwrapped since the last reset |
+| 16 | float32 | yaw rate [deg/s], bias removed |
+| 20 | float32 | roll [deg] (reference) |
+| 24 | float32 | pitch [deg] (reference) |
+| 28 | float32 | gyro bias Z [deg/s] |
+| 32 | uint16 | flags (`nav_flags` above) |
+| 34 | uint16 | IMU gaps since the last reset |
+| 36 | uint8 | reset count |
+| 37 | uint8[3] | reserved |
+
 To test without hardware, run `python tools/mock_device.py --port 8080 --imu`.
-Add `--imu-lose-every N` to drop 3 "sensor" frames every N frames and
-`--imu-ppm P` to change the simulated clock error. The default of 3000 ppm
-makes some ticks carry 0 or 2 frames.
+The simulated car drives for 3 s with left and right turns, then stands still
+for 3 s, so calibration, stops and `YAW 0` can be seen. Add `--imu-lose-every N`
+to drop 3 "sensor" frames every N frames and `--imu-ppm P` to change the
+simulated clock error. The default of 3000 ppm makes some ticks carry 0 or 2
+frames.
 
 ### Driver notes
 
@@ -572,6 +711,9 @@ makes some ticks carry 0 or 2 frames.
 - `main/imu_logger.c` handles the per-tick FIFO poll, timestamp
   reconstruction, the frame ring buffer, statistics and the vehicle-axis
   mapping.
+- `main/yaw_estimator.c` holds the yaw, bias and roll/pitch logic as plain C
+  without ESP-IDF dependencies. `main/nav_logger.c` runs it in the sampling task
+  and keeps the yaw records for the web server.
 
 ## Design notes
 

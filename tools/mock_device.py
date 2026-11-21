@@ -2,8 +2,8 @@
 """Mock PAW3395 Wi-Fi monitor for testing the web app without hardware.
 
 Serves main/web/* and implements the same HTTP + WebSocket protocol as the
-phase 5 firmware (v1) or, with --imu, the phase 6 firmware (v2, BMI270 frames).
-See main/motion_protocol.h.  Python standard library only.
+phase 5 firmware (v1) or, with --imu, the phase 6 firmware (v3: BMI270 frames
+and yaw records).  See main/motion_protocol.h.  Python standard library only.
 
     python tools/mock_device.py --port 8080
     python tools/mock_device.py --port 8080 --imu
@@ -14,6 +14,9 @@ Fault injection for testing the browser side:
     --disconnect-every S  close the WebSocket every S seconds (tests resume)
     --stall-at S          stop sending for --stall-seconds once, S seconds after connect
     --imu-lose-every N    with --imu, lose 3 BMI270 frames inside the "sensor" every N frames
+
+The simulated car alternates 3 s of driving (with left/right turns) and 3 s
+standing still, so the yaw calibration and stop detection can be seen.
 """
 
 import argparse
@@ -31,23 +34,199 @@ import time
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "main", "web")
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 PROTOCOL_VERSION = 1
-PROTOCOL_VERSION_IMU = 2
+PROTOCOL_VERSION_IMU = 3
 HEADER = struct.Struct("<2sBBBBHII")
-HEADER_IMU = struct.Struct("<2sBBBBBBII")
+HEADER_IMU = struct.Struct("<2sBBBBBBIIBBH")
 SAMPLE = struct.Struct("<IIhhBBBB")
 IMU_FRAME = struct.Struct("<IIII3h3hBBH")
+NAV_RECORD = struct.Struct("<IIIfffffHHB3x")
 MAX_SAMPLES = 64
 MAX_IMU_FRAMES = 64
+MAX_NAV_RECORDS = 64
 IMU_FLAG_GAP_BEFORE = 0x02
 IMU_FLAG_SYNTHETIC = 0x04
 IMU_ACC_LSB_PER_G = 4096.0      # +-8 g
 IMU_GYR_LSB_PER_DPS = 16.4      # +-2000 deg/s
 IMU_SENSORTIME_PER_FRAME = 256  # 100 Hz = 256 x 39.0625 us
+# main/yaw_estimator.h
+YAW_FLAG_UNCALIBRATED = 0x0001
+YAW_FLAG_STATIONARY = 0x0002
+YAW_FLAG_STILL = 0x0004
+YAW_FLAG_IMU_GAP = 0x0008
+YAW_FLAG_IMU_STALE = 0x0010
+YAW_FLAG_NO_IMU = 0x0020
+YAW_FLAG_RESET = 0x0040
+YAW_FLAG_TILT_GYRO_ONLY = 0x0100
+YAW_FLAG_PAW_INVALID = 0x0200
+NAV_CONFIG = {"still_gyro_dps": 2.0, "still_acc_g": 0.05, "still_paw_counts": 1, "still_min_squal": 20,
+              "still_hold_ms": 500, "still_correction": True, "bias_tau_ms": 2000, "tilt_tau_ms": 1000,
+              "tilt_gate_g": 0.1}
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
     ".css": "text/css; charset=utf-8",
     ".js": "text/javascript; charset=utf-8",
 }
+
+
+class MockYaw:
+    """Python rendition of main/yaw_estimator.c (same rules; roll/pitch without gyro coupling)."""
+
+    def __init__(self, period_us=10000):
+        c = NAV_CONFIG
+        self.period_us = period_us
+        self.still_gyro = c["still_gyro_dps"]
+        self.still_acc = c["still_acc_g"]
+        self.still_paw = c["still_paw_counts"]
+        self.min_squal = c["still_min_squal"]
+        self.hold_us = c["still_hold_ms"] * 1000
+        self.tau = c["bias_tau_ms"] / 1000.0
+        self.yaw = 0.0
+        self.tick_start_yaw = 0.0
+        self.bias = [0.0, 0.0, 0.0]
+        self.calibrated = False
+        self.have_frame = False
+        self.last_us = 0
+        self.last_gyr = [0.0, 0.0, 0.0]
+        self.last_still = False
+        self.roll = None
+        self.pitch = 0.0
+        self.gaps = 0
+        self.reset_flag = True
+        self.reset_count = 0
+        self.have_paw = False
+        self.last_paw_us = 0
+        self.candidate = False
+        self.stationary = False
+        self.imu_seq = 0
+        self.new_tick()
+
+    def new_tick(self):
+        self.tick_frames = 0
+        self.tick_still = True
+        self.tick_gap = False
+        self.tick_tilt_gyro_only = False
+        self.tick_sum = [0.0, 0.0, 0.0]
+        self.tick_held = 0.0
+        self.tick_anchor = self.yaw
+
+    def reset(self):
+        self.yaw = 0.0
+        self.tick_start_yaw = 0.0
+        self.tick_anchor = 0.0
+        self.tick_held = 0.0
+        self.cand_yaw = 0.0
+        self.gaps = 0
+        self.reset_flag = True
+        self.reset_count = (self.reset_count + 1) & 0xFF
+
+    def add(self, ts, acc, gyr, lost, imu_seq):
+        rate = [gyr[i] - self.bias[i] for i in range(3)]
+        acc_norm = math.sqrt(sum(a * a for a in acc))
+        still = abs(acc_norm - 1.0) < self.still_acc and math.sqrt(sum(r * r for r in rate)) < self.still_gyro
+        dt = 0.0
+        if self.have_frame:
+            if lost:
+                self.gaps = min(self.gaps + 1, 0xFFFF)
+                self.tick_gap = True
+                self.tick_still = False
+                self.candidate = False
+                self.stationary = False
+            else:
+                d = (ts - self.last_us) & 0xFFFFFFFF
+                dt = (d if self.period_us // 2 <= d <= self.period_us * 3 // 2 else self.period_us) * 1e-6
+        if self.stationary and not still:
+            self.stationary = False
+            self.candidate = False
+            self.yaw += self.tick_held
+            self.tick_held = 0.0
+        if dt > 0:
+            increment = 0.5 * ((self.last_gyr[2] - self.bias[2]) + rate[2]) * dt
+            if self.stationary:
+                self.tick_held += increment
+            else:
+                self.yaw += increment
+        if self.tick_frames == 0:
+            self.tick_anchor = self.yaw
+        roll_acc = math.degrees(math.atan2(-acc[1], -acc[2]))
+        pitch_acc = math.degrees(math.atan2(acc[0], math.hypot(acc[1], acc[2])))
+        usable = abs(acc_norm - 1.0) < NAV_CONFIG["tilt_gate_g"]
+        if not usable:
+            self.tick_tilt_gyro_only = True
+        if self.roll is None:
+            self.roll, self.pitch = roll_acc, pitch_acc
+        elif dt > 0:
+            self.roll += rate[0] * dt
+            self.pitch += rate[1] * dt
+            if usable:
+                alpha = dt / (NAV_CONFIG["tilt_tau_ms"] / 1000.0 + dt)
+                self.roll += alpha * (roll_acc - self.roll)
+                self.pitch += alpha * (pitch_acc - self.pitch)
+        self.tick_frames += 1
+        self.tick_still = self.tick_still and still
+        for i in range(3):
+            self.tick_sum[i] += gyr[i]
+        self.last_gyr = list(gyr)
+        self.last_still = still
+        self.last_us = ts
+        self.have_frame = True
+        self.imu_seq = imu_seq
+
+    def end_tick(self, seq, ts, dx, dy, squal):
+        since = ((ts - self.last_us + 0x80000000) & 0xFFFFFFFF) - 0x80000000
+        fresh = self.have_frame and abs(since) <= 3 * self.period_us
+        paw_ok = squal >= self.min_squal
+        paw_still = paw_ok and abs(dx) <= self.still_paw and abs(dy) <= self.still_paw
+        imu_still = fresh and (self.tick_still if self.tick_frames else self.last_still)
+        still = paw_still and imu_still and not self.tick_gap
+        if not still:
+            self.yaw += self.tick_held
+        self.tick_held = 0.0
+        if not still:
+            self.candidate = False
+            self.stationary = False
+        else:
+            if not self.candidate:
+                self.candidate = True
+                self.cand_first = not self.calibrated
+                self.cand_us = 0
+                self.cand_yaw = self.tick_anchor if self.tick_frames else self.tick_start_yaw
+                self.cand_sum = [0.0, 0.0, 0.0]
+                self.cand_n = 0
+                self.cand_ref = list(self.bias)
+            self.cand_us += ((ts - self.last_paw_us) & 0xFFFFFFFF) if self.have_paw else self.period_us
+            self.cand_n += self.tick_frames
+            for i in range(3):
+                self.cand_sum[i] += self.tick_sum[i]
+            duration = self.cand_us
+            if not self.stationary and duration >= self.hold_us and self.cand_n > 0:
+                self.stationary = True
+                self.yaw = self.cand_yaw
+            if self.stationary:
+                d = duration * 1e-6
+                w = 1.0 if self.cand_first or self.tau <= 0 else d / (d + self.tau)
+                self.bias = [self.cand_ref[i] + w * (self.cand_sum[i] / self.cand_n - self.cand_ref[i])
+                             for i in range(3)]
+                self.calibrated = True
+        rate = self.last_gyr[2] - self.bias[2] if self.have_frame else 0.0
+        yaw = self.yaw + (rate * since * 1e-6 if fresh and not self.stationary else 0.0)
+        flags = 0
+        if not self.calibrated: flags |= YAW_FLAG_UNCALIBRATED
+        if self.stationary: flags |= YAW_FLAG_STATIONARY
+        if still: flags |= YAW_FLAG_STILL
+        if self.tick_gap: flags |= YAW_FLAG_IMU_GAP
+        if not self.have_frame: flags |= YAW_FLAG_NO_IMU
+        elif not fresh: flags |= YAW_FLAG_IMU_STALE
+        if self.reset_flag: flags |= YAW_FLAG_RESET
+        if self.tick_tilt_gyro_only: flags |= YAW_FLAG_TILT_GYRO_ONLY
+        if not paw_ok: flags |= YAW_FLAG_PAW_INVALID
+        record = (seq & 0xFFFFFFFF, ts & 0xFFFFFFFF, self.imu_seq & 0xFFFFFFFF, yaw, rate, self.roll or 0.0,
+                  self.pitch, self.bias[2], flags, self.gaps, self.reset_count)
+        self.reset_flag = False
+        self.new_tick()
+        self.tick_start_yaw = self.yaw
+        self.last_paw_us = ts
+        self.have_paw = True
+        return record
 
 
 class Sampler:
@@ -79,6 +258,17 @@ class Sampler:
             self.imu_sensor_lost = 0
             self.imu_window = collections.deque()
             self.imu_max_per_poll = 0
+            # One yaw record per PAW3395 sample (same sequence), as nav_logger.
+            self.nav = MockYaw()
+            self.nav_ring_samples = imu.nav_ring_samples
+            self.nav_ring = [None] * self.nav_ring_samples
+            self.nav_next_seq = 0
+            self.nav_filled = 0
+            self.nav_still_periods = 0
+            self.nav_gap_ticks = 0
+            self.nav_resets = 0
+            self.nav_last_still_us = None
+            self.nav_reset_requested = False
 
     def now_us(self):
         return self.boot_us + int((time.monotonic() - self.t0) * 1e6)
@@ -110,6 +300,10 @@ class Sampler:
             frame = (self.imu_next_seq & 0xFFFFFFFF, ts & 0xFFFFFFFF, seq & 0xFFFFFFFF, sensortime,
                      *acc, *gyr, flags, 0, min(lost, 0xFFFF))
             self.imu_ring[self.imu_next_seq % self.imu_ring_samples] = frame
+            # Vehicle frame for the yaw estimate (default mounting +X -Y -Z).
+            body_acc = (acc[0] / IMU_ACC_LSB_PER_G, -acc[1] / IMU_ACC_LSB_PER_G, -acc[2] / IMU_ACC_LSB_PER_G)
+            body_gyr = (gyr[0] / IMU_GYR_LSB_PER_DPS, -gyr[1] / IMU_GYR_LSB_PER_DPS, -gyr[2] / IMU_GYR_LSB_PER_DPS)
+            self.nav.add(ts & 0xFFFFFFFF, body_acc, body_gyr, lost, self.imu_next_seq)
             self.imu_next_seq += 1
             self.imu_window.append(ts)
             count += 1
@@ -125,20 +319,38 @@ class Sampler:
             self.next_seq = due - self.ring_samples + 1
             if self.imu:
                 self.imu_poll(self.next_seq - 1, store=False)
+                self.nav_next_seq = self.next_seq
+                self.nav_filled = 0
         while self.next_seq <= due:
             seq = self.next_seq
             ts = self.boot_us + seq * self.period_us + random.randint(0, 40)
             t = ts / 1e6
-            # Car-like pattern: forward speed oscillates, lateral slips during turns.
-            dx = int(round(150 * max(0.0, math.sin(2 * math.pi * t / 6.0)) + random.gauss(0, 2)))
-            dy = int(round(30 * math.sin(2 * math.pi * t / 2.0) * (dx > 20) + random.gauss(0, 1)))
+            # Car-like pattern: 3 s driving (forward speed oscillates, lateral slip in turns), 3 s standing.
+            moving = math.sin(2 * math.pi * t / 6.0) > 0
+            noise = 2.0 if moving else 0.3
+            dx = int(round(150 * max(0.0, math.sin(2 * math.pi * t / 6.0)) + random.gauss(0, noise)))
+            dy = int(round(30 * math.sin(2 * math.pi * t / 2.0) * (dx > 20) + random.gauss(0, noise / 2)))
             squal = max(0, min(255, int(round(105 + 15 * math.sin(2 * math.pi * t / 9.0) + random.gauss(0, 2)))))
             motion = 0x80 if (dx or dy) else 0x00
             self.ring[seq % self.ring_samples] = (seq, ts & 0xFFFFFFFF, dx, dy, squal, motion, 0x02)
             self.window.append(ts)
             self.next_seq += 1
             if self.imu:
+                if self.nav_reset_requested:
+                    self.nav_reset_requested = False
+                    self.nav.reset()
+                    self.nav_resets += 1
                 self.imu_poll(seq)
+                record = self.nav.end_tick(seq, ts & 0xFFFFFFFF, dx, dy, squal)
+                if record[8] & YAW_FLAG_STATIONARY:
+                    if self.nav_last_still_us is None or ts - self.nav_last_still_us > 2 * self.period_us:
+                        self.nav_still_periods += 1
+                    self.nav_last_still_us = ts
+                if record[8] & YAW_FLAG_IMU_GAP:
+                    self.nav_gap_ticks += 1
+                self.nav_ring[seq % self.nav_ring_samples] = record
+                self.nav_next_seq = seq + 1
+                self.nav_filled = min(self.nav_filled + 1, self.nav_ring_samples)
         while len(self.window) > 2 and self.window[-1] - self.window[0] > 1_000_000:
             self.window.popleft()
 
@@ -149,9 +361,13 @@ class Sampler:
     def imu_read(self, cursor, max_frames):
         return ring_read(self.imu_ring, self.imu_ring_samples, self.imu_next_seq, cursor, max_frames)
 
+    def nav_read(self, cursor, max_records):
+        return ring_read(self.nav_ring, self.nav_ring_samples, self.nav_next_seq, cursor, max_records,
+                         self.nav_filled)
 
-def ring_read(ring, size, next_seq, cursor, max_count):
-    retained = min(next_seq, size)
+
+def ring_read(ring, size, next_seq, cursor, max_count, filled=None):
+    retained = min(next_seq if filled is None else filled, size)
     oldest = next_seq - retained
     lost = 0
     if cursor > next_seq:
@@ -191,13 +407,16 @@ def encode_packet(packet_seq, period_us, samples):
     return bytes(out)
 
 
-def encode_imu_packet(packet_seq, period_us, samples, frames):
+def encode_imu_packet(packet_seq, period_us, samples, frames, records):
     out = bytearray(HEADER_IMU.pack(b"PW", PROTOCOL_VERSION_IMU, HEADER_IMU.size, SAMPLE.size, len(samples),
-                                    IMU_FRAME.size, len(frames), packet_seq & 0xFFFFFFFF, period_us))
+                                    IMU_FRAME.size, len(frames), packet_seq & 0xFFFFFFFF, period_us,
+                                    NAV_RECORD.size, len(records), 0))
     for s in samples:
         out += SAMPLE.pack(*s, 0)
     for f in frames:
         out += IMU_FRAME.pack(*f)
+    for r in records:
+        out += NAV_RECORD.pack(*r)
     return bytes(out)
 
 
@@ -291,7 +510,7 @@ class MockDevice:
         self.active_writer = writer
         print("WebSocket client connected")
 
-        state = {"cursor": None, "imu_cursor": None}
+        state = {"cursor": None, "imu_cursor": None, "nav_cursor": None}
         s = self.sampler
 
         async def receive():
@@ -303,13 +522,20 @@ class MockDevice:
                     writer.write(ws_frame(0xA, data))
                 elif opcode == 0x1:
                     message = json.loads(data.decode())
-                    if message.get("cmd") == "stream":
+                    if message.get("cmd") == "reset_yaw" and s.imu:
+                        s.nav_reset_requested = True
+                        print("yaw reset requested")
+                    elif message.get("cmd") == "stream":
                         s.produce_until_now()
                         state["cursor"] = message.get("from", s.next_seq)
                         if s.imu:
-                            state["imu_cursor"] = (message["imu_from"] if "from" in message and "imu_from" in message
+                            resume = "from" in message
+                            state["imu_cursor"] = (message["imu_from"] if resume and "imu_from" in message
                                                    else s.imu_next_seq)
-                        print("stream requested from", state["cursor"], "imu from", state["imu_cursor"])
+                            state["nav_cursor"] = (message.get("nav_from", message["from"]) if resume
+                                                   else s.nav_next_seq)
+                        print("stream requested from", state["cursor"], "imu from", state["imu_cursor"],
+                              "nav from", state["nav_cursor"])
 
         receiver = asyncio.ensure_future(receive())
         s.produce_until_now()
@@ -322,11 +548,14 @@ class MockDevice:
                             "acc_range_g": 8, "gyr_range_dps": 2000, "acc_lsb_per_g": IMU_ACC_LSB_PER_G,
                             "gyr_lsb_per_dps": IMU_GYR_LSB_PER_DPS, "body_axes": ["+X", "-Y", "-Z"],
                             "right_handed": True, "ring_samples": s.imu_ring_samples, "next_seq": s.imu_next_seq}
+            hello["nav"] = dict(NAV_CONFIG, record_size=NAV_RECORD.size, ring_samples=s.nav_ring_samples,
+                                next_seq=s.nav_next_seq)
         writer.write(ws_frame(0x1, json.dumps(hello).encode()))
         packet_seq = 0
         packets = 0
         ring_lost = 0
         imu_ring_lost = 0
+        nav_ring_lost = 0
         connected_at = time.monotonic()
         next_status = time.monotonic()
         stalled = False
@@ -348,19 +577,23 @@ class MockDevice:
                         samples, state["cursor"], lost = s.read(state["cursor"], MAX_SAMPLES)
                         ring_lost += lost
                         frames = []
+                        records = []
                         if s.imu:
                             frames, state["imu_cursor"], lost = s.imu_read(state["imu_cursor"], MAX_IMU_FRAMES)
                             imu_ring_lost += lost
-                        if not samples and not frames:
+                            records, state["nav_cursor"], lost = s.nav_read(state["nav_cursor"], MAX_NAV_RECORDS)
+                            nav_ring_lost += lost
+                        if not samples and not frames and not records:
                             break
                         skip = self.args.drop_every and (packet_seq + 1) % self.args.drop_every == 0
                         if not skip:
-                            packet = (encode_imu_packet(packet_seq, s.period_us, samples, frames) if s.imu
+                            packet = (encode_imu_packet(packet_seq, s.period_us, samples, frames, records) if s.imu
                                       else encode_packet(packet_seq, s.period_us, samples))
                             writer.write(ws_frame(0x2, packet))
                             packets += 1
                         packet_seq += 1
-                        if len(samples) < MAX_SAMPLES and len(frames) < MAX_IMU_FRAMES:
+                        if (len(samples) < MAX_SAMPLES and len(frames) < MAX_IMU_FRAMES and
+                                len(records) < MAX_NAV_RECORDS):
                             break
                 if time.monotonic() >= next_status:
                     next_status = time.monotonic() + 1.0
@@ -389,6 +622,16 @@ class MockDevice:
                             "imu_backlog": 0 if state["imu_cursor"] is None else s.imu_next_seq - state["imu_cursor"],
                             "imu_ring_lost": imu_ring_lost})
                         s.imu_max_per_poll = 0
+                        n = s.nav
+                        status.update({
+                            "nav_next_seq": s.nav_next_seq, "nav_calibrated": n.calibrated,
+                            "nav_stationary": n.stationary, "nav_bias_dps": [round(b, 4) for b in n.bias],
+                            "nav_still_periods": s.nav_still_periods,
+                            "nav_last_still_ms": (-1 if s.nav_last_still_us is None
+                                                  else (s.now_us() - s.nav_last_still_us) // 1000),
+                            "nav_gap_ticks": s.nav_gap_ticks, "nav_resets": s.nav_resets,
+                            "nav_backlog": 0 if state["nav_cursor"] is None else s.nav_next_seq - state["nav_cursor"],
+                            "nav_ring_lost": nav_ring_lost})
                     writer.write(ws_frame(0x1, json.dumps(status).encode()))
                 await writer.drain()
         except (ConnectionError, asyncio.IncompleteReadError):
@@ -412,8 +655,10 @@ async def main():
     parser.add_argument("--disconnect-every", type=float, default=0)
     parser.add_argument("--stall-at", type=float, default=0)
     parser.add_argument("--stall-seconds", type=float, default=5)
-    parser.add_argument("--imu", action="store_true", help="emulate phase 6 (protocol v2 with BMI270 frames)")
+    parser.add_argument("--imu", action="store_true",
+                        help="emulate phase 6 (protocol v3: BMI270 frames and yaw records)")
     parser.add_argument("--imu-ring-samples", type=int, default=2048)
+    parser.add_argument("--nav-ring-samples", type=int, default=1024)
     parser.add_argument("--imu-ppm", type=float, default=3000,
                         help="BMI270 clock error vs ESP32 (makes some ticks read 0 or 2 frames)")
     parser.add_argument("--imu-lose-every", type=int, default=0)

@@ -308,7 +308,7 @@ static void store_frames(const imu_frame_t *frames, size_t count)
     portEXIT_CRITICAL(&s_lock);
 }
 
-static void poll_synthetic(uint32_t tick_sequence)
+static size_t poll_synthetic(uint32_t tick_sequence)
 {
     const int64_t now = esp_timer_get_time();
     const float t = (float)now * 1e-6f;
@@ -316,7 +316,7 @@ static void poll_synthetic(uint32_t tick_sequence)
     const float a = s_info.acc_lsb_per_g;
     const float g = s_info.gyr_lsb_per_dps;
     /* Sensor lying face up: +1 g on the BMI270 Z axis at rest. */
-    imu_frame_t frame = {
+    s_out[0] = (imu_frame_t){
         .sequence = s_sequence++,
         .tick_sequence = tick_sequence,
         .timestamp_us = (uint32_t)now,
@@ -329,18 +329,21 @@ static void poll_synthetic(uint32_t tick_sequence)
                 (int16_t)lroundf(g * 90.0f * sinf(two_pi * t / 2.0f))},
         .flags = IMU_FRAME_FLAG_SYNTHETIC,
     };
-    store_frames(&frame, 1);
+    store_frames(s_out, 1);
     account_poll(now, 1, 0);
+    return 1;
 }
 
-void imu_logger_poll(uint32_t tick_sequence)
+size_t imu_logger_poll(uint32_t tick_sequence, const imu_frame_t **frames)
 {
+    if (frames != NULL) {
+        *frames = s_out;
+    }
     if (!s_info.present) {
-        return;
+        return 0;
     }
     if (s_config.synthetic) {
-        poll_synthetic(tick_sequence);
-        return;
+        return poll_synthetic(tick_sequence);
     }
 
     const int64_t start = esp_timer_get_time();
@@ -352,7 +355,7 @@ void imu_logger_poll(uint32_t tick_sequence)
             s_after_read_error = true;
         }
         account_poll(start, 0, (uint32_t)(esp_timer_get_time() - start));
-        return;
+        return 0;
     }
 
     size_t to_read = (size_t)length + 4U; /* + the sensortime frame that follows the last frame */
@@ -366,7 +369,7 @@ void imu_logger_poll(uint32_t tick_sequence)
         ++s_totals_read_errors;
         s_after_read_error = true;
         account_poll(start, 0, (uint32_t)(end - start));
-        return;
+        return 0;
     }
 
     bmi270_fifo_info_t info;
@@ -477,6 +480,7 @@ void imu_logger_poll(uint32_t tick_sequence)
 
     store_frames(s_out, count);
     account_poll(start, (uint32_t)count, (uint32_t)(end - start));
+    return count;
 }
 
 size_t imu_logger_read(uint32_t *cursor, imu_frame_t *frames, size_t max_frames, uint32_t *lost)

@@ -12,7 +12,7 @@
 /* Above lwIP (18) and the HTTP server (5); Wi-Fi itself runs on core 0. */
 #define SAMPLER_TASK_PRIORITY 20
 #define SAMPLER_TASK_STACK    4096
-/* A tick hook (phase 6) runs I2C transfers in this task. */
+/* A tick hook (phase 6) runs I2C transfers and the yaw estimate in this task. */
 #define SAMPLER_TASK_STACK_WITH_HOOK 6144
 #if CONFIG_FREERTOS_UNICORE
 #define SAMPLER_TASK_CORE 0
@@ -145,7 +145,7 @@ static void sampler_task(void *arg)
         s_stats.late_reads = late_reads;
         portEXIT_CRITICAL(&s_lock);
         if (s_config.tick_hook != NULL) {
-            s_config.tick_hook(sequence);
+            s_config.tick_hook(&sample);
         }
         ++sequence;
     }

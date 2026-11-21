@@ -5,6 +5,7 @@
 
 #include "imu_logger.h"
 #include "motion_logger.h"
+#include "nav_logger.h"
 
 /*
  * Binary WebSocket packet, protocol version 1.  All multi-byte fields are
@@ -33,14 +34,21 @@
  * The BLE "graph" characteristics 0006/0007 carry delta + 32768 as uint16;
  * this protocol carries the signed delta itself, with no offset.
  *
- * Protocol version 2 (phase 6) adds BMI270 frames.  The header is the same
- * except:
- *   2  uint8     protocol version (2)
+ * Protocol version 3 (phase 6) adds BMI270 frames and navigation results.
+ * The header is 20 bytes; the first 16 are as above except:
+ *   2  uint8     protocol version (3)
+ *   3  uint8     header size in bytes (20)
  *   5  uint8     PAW3395 sample count (0..64)
  *   6  uint8     IMU frame size in bytes (32)
  *   7  uint8     IMU frame count (0..64)
+ *  16  uint8     navigation record size in bytes (40)
+ *  17  uint8     navigation record count (0..64)
+ *  18  uint16    reserved (0)
  * The PAW3395 samples (same 16-byte layout as above) are followed by the IMU
- * frames (32 bytes each):
+ * frames and then by the navigation records.  Readers must step by the sizes
+ * in the header: later stages may append fields to a frame or record.
+ *
+ * IMU frame (32 bytes):
  *   0  uint32    IMU frame sequence (+1 per frame stored; contiguous)
  *   4  uint32    timestamp in microseconds of the sample (same clock as above)
  *   8  uint32    PAW3395 sample sequence of the 10 ms tick that read this frame
@@ -50,19 +58,40 @@
  *  28  uint8     flags (IMU_FRAME_FLAG_*)
  *  29  uint8     reserved (0)
  *  30  uint16    BMI270 samples lost just before this frame (FIFO overflow, I2C error)
+ *
+ * Navigation record (40 bytes, one per PAW3395 sample, computed on the ESP32):
+ *   0  uint32    PAW3395 sample sequence of the tick
+ *   4  uint32    timestamp in microseconds (that sample's)
+ *   8  uint32    sequence of the newest IMU frame used
+ *  12  float32   yaw [deg], unwrapped since the last reset, positive clockwise seen from above
+ *  16  float32   yaw rate [deg/s], gyro bias removed
+ *  20  float32   roll [deg] (reference only)
+ *  24  float32   pitch [deg] (reference only)
+ *  28  float32   gyro bias Z [deg/s]
+ *  32  uint16    flags (YAW_FLAG_*)
+ *  34  uint16    IMU gaps since the last reset
+ *  36  uint8     reset count (+1 per yaw reset)
+ *  37  uint8[3]  reserved (0)
+ *
+ * Protocol version 2 (early phase 6 builds) is version 3 without the
+ * navigation block, with a 16-byte header.
  */
 #define MOTION_PROTOCOL_VERSION 1
-#define MOTION_PROTOCOL_VERSION_IMU 2
+#define MOTION_PROTOCOL_VERSION_IMU 3
 #define MOTION_PROTOCOL_HEADER_SIZE 16
+#define MOTION_PROTOCOL_HEADER_SIZE_IMU 20
 #define MOTION_PROTOCOL_SAMPLE_SIZE 16
 #define MOTION_PROTOCOL_IMU_FRAME_SIZE 32
+#define MOTION_PROTOCOL_NAV_RECORD_SIZE 40
 #define MOTION_PROTOCOL_MAX_SAMPLES 64
 #define MOTION_PROTOCOL_MAX_IMU_FRAMES 64
+#define MOTION_PROTOCOL_MAX_NAV_RECORDS 64
 #define MOTION_PROTOCOL_MAX_PACKET_SIZE \
     (MOTION_PROTOCOL_HEADER_SIZE + MOTION_PROTOCOL_MAX_SAMPLES * MOTION_PROTOCOL_SAMPLE_SIZE)
-#define MOTION_PROTOCOL_MAX_IMU_PACKET_SIZE                                                   \
-    (MOTION_PROTOCOL_HEADER_SIZE + MOTION_PROTOCOL_MAX_SAMPLES * MOTION_PROTOCOL_SAMPLE_SIZE + \
-     MOTION_PROTOCOL_MAX_IMU_FRAMES * MOTION_PROTOCOL_IMU_FRAME_SIZE)
+#define MOTION_PROTOCOL_MAX_IMU_PACKET_SIZE                                                       \
+    (MOTION_PROTOCOL_HEADER_SIZE_IMU + MOTION_PROTOCOL_MAX_SAMPLES * MOTION_PROTOCOL_SAMPLE_SIZE + \
+     MOTION_PROTOCOL_MAX_IMU_FRAMES * MOTION_PROTOCOL_IMU_FRAME_SIZE +                             \
+     MOTION_PROTOCOL_MAX_NAV_RECORDS * MOTION_PROTOCOL_NAV_RECORD_SIZE)
 
 /**
  * Encode one packet.  Returns the number of bytes written, or 0 if the
@@ -72,8 +101,9 @@ size_t motion_protocol_encode(uint8_t *buffer, size_t capacity, uint32_t packet_
                               uint32_t period_us, const motion_sample_t *samples,
                               size_t sample_count);
 
-/** Encode one protocol v2 packet (at least one sample or frame). */
+/** Encode one protocol v3 packet (at least one sample, frame or record). */
 size_t motion_protocol_encode_imu(uint8_t *buffer, size_t capacity, uint32_t packet_sequence,
                                   uint32_t period_us, const motion_sample_t *samples,
                                   size_t sample_count, const imu_frame_t *frames,
-                                  size_t frame_count);
+                                  size_t frame_count, const nav_sample_t *records,
+                                  size_t record_count);

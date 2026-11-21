@@ -5,9 +5,12 @@
 // ===================================================================
 const PROTOCOL_VERSION = 1;
 const PROTOCOL_VERSION_IMU = 2;
+const PROTOCOL_VERSION_NAV = 3;
 const HEADER_SIZE = 16;
+const HEADER_SIZE_NAV = 20;
 const SAMPLE_SIZE = 16;
 const IMU_FRAME_SIZE = 32;
+const NAV_RECORD_SIZE = 40;
 const FLAG_READ_ERROR = 0x01;
 const FLAG_SYNTHETIC = 0x02;
 const FLAG_LATE = 0x04;
@@ -17,6 +20,17 @@ const IMU_FLAG_SYNTHETIC = 0x04;
 const IMU_FLAG_ACC_SATURATED = 0x08;
 const IMU_FLAG_GYR_SATURATED = 0x10;
 const IMU_FLAG_NO_TIME_BASE = 0x40;
+// Navigation record flags (main/yaw_estimator.h YAW_FLAG_*).
+const NAV_FLAG_UNCALIBRATED = 0x0001;
+const NAV_FLAG_STATIONARY = 0x0002;
+const NAV_FLAG_STILL = 0x0004;
+const NAV_FLAG_IMU_GAP = 0x0008;
+const NAV_FLAG_IMU_STALE = 0x0010;
+const NAV_FLAG_NO_IMU = 0x0020;
+const NAV_FLAG_RESET = 0x0040;
+const NAV_FLAG_GYRO_SATURATED = 0x0080;
+const NAV_FLAG_TILT_GYRO_ONLY = 0x0100;
+const NAV_FLAG_PAW_INVALID = 0x0200;
 const U32 = 4294967296;
 
 function decodePacket(buffer) {
@@ -24,17 +38,25 @@ function decodePacket(buffer) {
   if (buffer.byteLength < HEADER_SIZE) throw new Error('packet too short');
   if (view.getUint8(0) !== 0x50 || view.getUint8(1) !== 0x57) throw new Error('bad magic');
   const version = view.getUint8(2);
-  if (version !== PROTOCOL_VERSION && version !== PROTOCOL_VERSION_IMU) {
+  if (version !== PROTOCOL_VERSION && version !== PROTOCOL_VERSION_IMU && version !== PROTOCOL_VERSION_NAV) {
     throw new Error('unsupported protocol version ' + version);
   }
   const headerSize = view.getUint8(3);
   const sampleSize = view.getUint8(4);
   const count = view.getUint8(5);
-  const imuSize = version === PROTOCOL_VERSION_IMU ? view.getUint8(6) : 0;
-  const imuCount = version === PROTOCOL_VERSION_IMU ? view.getUint8(7) : 0;
-  if (headerSize !== HEADER_SIZE || sampleSize !== SAMPLE_SIZE) throw new Error('unexpected header/sample size');
+  const imuSize = version >= PROTOCOL_VERSION_IMU ? view.getUint8(6) : 0;
+  const imuCount = version >= PROTOCOL_VERSION_IMU ? view.getUint8(7) : 0;
+  if (headerSize !== (version === PROTOCOL_VERSION_NAV ? HEADER_SIZE_NAV : HEADER_SIZE) || sampleSize !== SAMPLE_SIZE) {
+    throw new Error('unexpected header/sample size');
+  }
+  if (buffer.byteLength < headerSize) throw new Error('packet too short');
+  const navSize = version === PROTOCOL_VERSION_NAV ? view.getUint8(16) : 0;
+  const navCount = version === PROTOCOL_VERSION_NAV ? view.getUint8(17) : 0;
   if (imuCount > 0 && imuSize < IMU_FRAME_SIZE) throw new Error('unexpected IMU frame size');
-  if (buffer.byteLength !== headerSize + count * sampleSize + imuCount * imuSize) throw new Error('length mismatch');
+  if (navCount > 0 && navSize < NAV_RECORD_SIZE) throw new Error('unexpected navigation record size');
+  if (buffer.byteLength !== headerSize + count * sampleSize + imuCount * imuSize + navCount * navSize) {
+    throw new Error('length mismatch');
+  }
   const packetSeq = view.getUint32(8, true);
   const periodUs = view.getUint32(12, true);
   const samples = new Array(count);
@@ -65,7 +87,32 @@ function decodePacket(buffer) {
       packetSeq,
     };
   }
-  return { version, packetSeq, periodUs, samples, imu };
+  const nav = new Array(navCount);
+  for (let i = 0; i < navCount; i++, o += navSize) {
+    nav[i] = {
+      seq: view.getUint32(o, true),
+      ts32: view.getUint32(o + 4, true),
+      imuSeq: view.getUint32(o + 8, true),
+      yaw: view.getFloat32(o + 12, true),
+      rate: view.getFloat32(o + 16, true),
+      roll: view.getFloat32(o + 20, true),
+      pitch: view.getFloat32(o + 24, true),
+      biasZ: view.getFloat32(o + 28, true),
+      flags: view.getUint16(o + 32, true),
+      gaps: view.getUint16(o + 34, true),
+      resetCount: view.getUint8(o + 36),
+      packetSeq,
+    };
+  }
+  return { version, packetSeq, periodUs, samples, imu, nav };
+}
+
+// Angle in (-180, 180].
+function wrapDeg(deg) {
+  let w = deg % 360;
+  if (w <= -180) w += 360;
+  else if (w > 180) w -= 360;
+  return w;
 }
 
 // Signed distance a - b between uint32 sequence numbers.
@@ -369,6 +416,95 @@ class ImuRing {
 const imuRing = new ImuRing(32768);
 
 // ===================================================================
+// Navigation records (protocol v3): yaw computed on the ESP32, one record per PAW3395 sample
+// ===================================================================
+let navInfo = null; // hello.nav
+
+const navTracker = {
+  nextSeq: null,
+  lastTs32: null,
+  tsHigh: 0,
+  received: 0,
+  lost: 0,
+  duplicates: 0,
+  resetCounters() {
+    this.received = 0;
+    this.lost = 0;
+    this.duplicates = 0;
+  },
+  resetForBoot() {
+    this.nextSeq = null;
+    this.lastTs32 = null;
+    this.tsHigh = 0;
+  },
+  unwrapTs(ts32) {
+    if (this.lastTs32 !== null && ts32 < this.lastTs32 && this.lastTs32 - ts32 > U32 / 2) this.tsHigh += U32;
+    this.lastTs32 = ts32;
+    return this.tsHigh + ts32;
+  },
+  accept(records) {
+    const fresh = [];
+    for (const r of records) {
+      r.gapBefore = 0;
+      if (this.nextSeq !== null) {
+        const d = seqDiff(r.seq, this.nextSeq);
+        if (d < 0) { this.duplicates++; continue; }
+        if (d > 0) {
+          this.lost += d;
+          r.gapBefore = d;
+          onNavGap(this.nextSeq, d);
+        }
+      }
+      this.nextSeq = (r.seq + 1) % U32;
+      r.tsUs = this.unwrapTs(r.ts32);
+      this.received++;
+      fresh.push(r);
+    }
+    return fresh;
+  },
+};
+
+class NavRing {
+  constructor(capacity) {
+    this.cap = capacity;
+    this.t = new Float64Array(capacity);
+    this.v = [];
+    for (let k = 0; k < 4; k++) this.v.push(new Float32Array(capacity)); // yaw, rate, roll, pitch
+    this.gap = new Uint8Array(capacity);
+    this.clear();
+  }
+  clear() { this.start = 0; this.length = 0; }
+  push(r) {
+    let i;
+    if (this.length < this.cap) {
+      i = (this.start + this.length) % this.cap;
+      this.length++;
+    } else {
+      i = this.start;
+      this.start = (this.start + 1) % this.cap;
+    }
+    this.t[i] = r.tsUs;
+    this.v[0][i] = r.yaw;
+    this.v[1][i] = r.rate;
+    this.v[2][i] = r.roll;
+    this.v[3][i] = r.pitch;
+    // A reset makes the yaw jump to 0; do not draw a line across it.
+    this.gap[i] = r.gapBefore > 0 || (r.flags & NAV_FLAG_RESET) ? 1 : 0;
+  }
+  idx(k) { return (this.start + k) % this.cap; }
+  lowerBound(tMin) {
+    let lo = 0;
+    let hi = this.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.t[this.idx(mid)] < tMin) lo = mid + 1; else hi = mid;
+    }
+    return lo;
+  }
+}
+const navRing = new NavRing(32768);
+
+// ===================================================================
 // Trajectory: cumulative displacement in the sensor frame
 // ===================================================================
 // Raw: sum of Delta counts.  Physical: integral of (raw*slope + intercept) dt,
@@ -569,6 +705,25 @@ const IMU_CSV_COLUMNS = 'imu_sequence,imu_timestamp_us,imu_elapsed_ms,imu_tick_s
 const PAW_CSV_EMPTY = ','.repeat(10); // 11 empty PAW3395 fields
 const IMU_CSV_EMPTY = ','.repeat(18); // 19 empty IMU fields (all IMU columns except imu_in_tick)
 
+const RECORD_NAV_BYTES_PER_RECORD = 31;
+function newNavChunk() {
+  return {
+    seq: new Uint32Array(RECORD_CHUNK),
+    yaw: new Float32Array(RECORD_CHUNK),
+    rate: new Float32Array(RECORD_CHUNK),
+    roll: new Float32Array(RECORD_CHUNK),
+    pitch: new Float32Array(RECORD_CHUNK),
+    bias: new Float32Array(RECORD_CHUNK),
+    f: new Uint16Array(RECORD_CHUNK),
+    reset: new Uint8Array(RECORD_CHUNK),
+    imuSeq: new Uint32Array(RECORD_CHUNK),
+    gaps: new Uint16Array(RECORD_CHUNK),
+  };
+}
+const NAV_CSV_COLUMNS = 'yaw_deg,yaw_total_deg,yaw_rate_dps,roll_deg,pitch_deg,gyro_bias_z_dps,' +
+  'nav_flags,nav_reset_count,nav_imu_sequence,nav_imu_gaps';
+const NAV_CSV_EMPTY = ','.repeat(9); // 10 empty navigation fields
+
 const recorder = {
   state: 'idle', // idle | recording | stopped
   chunks: [],
@@ -589,6 +744,11 @@ const recorder = {
   imuCount: 0,
   imuLost: 0,
   imuSensorLost: 0,
+  // Navigation records (protocol v3 only), one per PAW3395 sample
+  nav: null, // hello.nav captured at START
+  navChunks: [],
+  navCount: 0,
+  navLost: 0,
   start() {
     this.chunks = [];
     this.count = 0;
@@ -610,6 +770,10 @@ const recorder = {
     this.imuCount = 0;
     this.imuLost = 0;
     this.imuSensorLost = 0;
+    this.nav = this.imu && deviceInfo.nav ? deviceInfo.nav : null;
+    this.navChunks = [];
+    this.navCount = 0;
+    this.navLost = 0;
     this.state = 'recording';
   },
   stop(reason) {
@@ -674,6 +838,38 @@ const recorder = {
   onImuGap(count) {
     if (this.state === 'recording' && this.imuCount > 0) this.imuLost += count;
   },
+  pushNav(r) {
+    if (this.state !== 'recording' || !this.nav) return;
+    if (this.navCount >= RECORD_MAX_SAMPLES) return; // the PAW3395 limit stops the recording
+    const ci = Math.floor(this.navCount / RECORD_CHUNK);
+    if (ci === this.navChunks.length) this.navChunks.push(newNavChunk());
+    const c = this.navChunks[ci];
+    const i = this.navCount % RECORD_CHUNK;
+    c.seq[i] = r.seq;
+    c.yaw[i] = r.yaw;
+    c.rate[i] = r.rate;
+    c.roll[i] = r.roll;
+    c.pitch[i] = r.pitch;
+    c.bias[i] = r.biasZ;
+    c.f[i] = r.flags;
+    c.reset[i] = r.resetCount;
+    c.imuSeq[i] = r.imuSeq;
+    c.gaps[i] = r.gaps;
+    this.navCount++;
+  },
+  onNavGap(count) {
+    if (this.state === 'recording' && this.navCount > 0) this.navLost += count;
+  },
+  navSeq(k) {
+    return this.navChunks[Math.floor(k / RECORD_CHUNK)].seq[k % RECORD_CHUNK];
+  },
+  navCsv(k) {
+    const c = this.navChunks[Math.floor(k / RECORD_CHUNK)];
+    const i = k % RECORD_CHUNK;
+    return wrapDeg(c.yaw[i]).toFixed(4) + ',' + c.yaw[i].toFixed(4) + ',' + c.rate[i].toFixed(3) + ',' +
+      c.roll[i].toFixed(3) + ',' + c.pitch[i].toFixed(3) + ',' + c.bias[i].toFixed(5) + ',' + c.f[i] + ',' +
+      c.reset[i] + ',' + c.imuSeq[i] + ',' + c.gaps[i];
+  },
   imuAt(k) {
     return [this.imuChunks[Math.floor(k / RECORD_CHUNK)], k % RECORD_CHUNK];
   },
@@ -724,9 +920,56 @@ const recorder = {
     const sum = this.summary();
     if (!sum) return null;
     const imu = this.imu;
+    const nav = this.nav;
+
+    // Rows first: the metadata reports how many navigation records had no PAW3395 row.
+    const { xSlope, xIntercept, ySlope, yIntercept } = scaling;
+    const body = [];
+    let rows = [];
+    const flush = () => {
+      if (rows.length >= 20000) {
+        body.push(rows.join('\n') + '\n');
+        rows = [];
+      }
+    };
+    const navEmpty = nav ? ',' + NAV_CSV_EMPTY : '';
+    let j = 0; // next IMU frame
+    let n = 0; // next navigation record
+    let navOrphans = 0;
+    const emitImuOnly = (k) => { rows.push(PAW_CSV_EMPTY + ',' + this.imuCsv(k, sum.firstTs) + ',' + navEmpty); flush(); };
+    const navColumns = (seq) => {
+      if (!nav) return '';
+      while (n < this.navCount && seqDiff(this.navSeq(n), seq) < 0) { n++; navOrphans++; }
+      return n < this.navCount && this.navSeq(n) === seq ? ',' + this.navCsv(n++) : navEmpty;
+    };
+    for (let k = 0; k < this.count; k++) {
+      const [c, i] = this.at(k);
+      const x = c.x[i];
+      const y = c.y[i];
+      let row = c.seq[i] + ',' + c.ts[i] + ',' + ((c.ts[i] - sum.firstTs) / 1000).toFixed(3) + ',' + c.q[i] + ',' +
+        x + ',' + y + ',' + csvNumber(x * xSlope + xIntercept) + ',' + csvNumber(y * ySlope + yIntercept) + ',' +
+        c.p[i] + ',' + c.m[i] + ',' + c.f[i];
+      if (imu) {
+        // Frames read in earlier ticks that have no PAW3395 row, then this tick's frames.
+        while (j < this.imuCount && this.imuTick(j) < c.seq[i]) emitImuOnly(j++);
+        const first = j;
+        while (j < this.imuCount && this.imuTick(j) === c.seq[i]) j++;
+        for (let m = first; m < j - 1; m++) emitImuOnly(m);
+        row += j > first ? ',' + this.imuCsv(j - 1, sum.firstTs) + ',' + (j - first) : ',' + IMU_CSV_EMPTY + ',0';
+      }
+      row += navColumns(c.seq[i]);
+      rows.push(row);
+      flush();
+    }
+    if (imu) {
+      while (j < this.imuCount) emitImuOnly(j++);
+    }
+    navOrphans += this.navCount - n;
+    if (rows.length) body.push(rows.join('\n') + '\n');
+
     const meta = [
       ['PAW3395 Wireless Monitor CSV'],
-      ['csv_format_version', imu ? 2 : 1],
+      ['csv_format_version', nav ? 3 : imu ? 2 : 1],
       ['exported_at', isoLocal(new Date())],
       ['record_start_pc', isoLocal(this.startedAt)],
       ['record_stop_pc', this.stoppedAt ? isoLocal(this.stoppedAt) : ''],
@@ -768,6 +1011,22 @@ const recorder = {
         ['imu_rate_hz', imuSum && imuSum.rateHz !== null ? imuSum.rateHz.toFixed(3) : ''],
       );
     }
+    if (nav) {
+      meta.push(
+        ['nav_still_gyro_dps', nav.still_gyro_dps],
+        ['nav_still_acc_g', nav.still_acc_g],
+        ['nav_still_paw_counts', nav.still_paw_counts],
+        ['nav_still_min_squal', nav.still_min_squal],
+        ['nav_still_hold_ms', nav.still_hold_ms],
+        ['nav_still_correction', nav.still_correction],
+        ['nav_bias_tau_ms', nav.bias_tau_ms],
+        ['nav_tilt_tau_ms', nav.tilt_tau_ms],
+        ['nav_tilt_gate_g', nav.tilt_gate_g],
+        ['nav_records', this.navCount],
+        ['nav_lost_records_transport', this.navLost],
+        ['nav_records_without_paw_row', navOrphans],
+      );
+    }
     meta.push(
       ['note', 'timestamp_us = ESP32 esp_timer microseconds since boot (monotonic; not wall-clock time)'],
       ['note', 'x_raw/y_raw = PAW3395 Delta_X/Delta_Y int16 counts accumulated since the previous read (BLE 0003/0004; BLE 0006/0007 = raw + 32768)'],
@@ -785,45 +1044,23 @@ const recorder = {
         ['note', 'imu_lost_before = BMI270 frames lost just before this frame (FIFO overflow or I2C error)'],
       );
     }
-    const parts = [meta.map((row) => '# ' + row.join(',')).join('\n') + '\n'];
+    if (nav) {
+      meta.push(
+        ['note', 'yaw columns: computed on the ESP32 at this PAW3395 sample time; empty = navigation record not received'],
+        ['note', 'yaw_total_deg = yaw since the last reset, unwrapped; yaw_deg = the same in (-180 180]; positive = clockwise seen from above (right turn); relative angle (the BMI270 has no magnetometer)'],
+        ['note', 'yaw = time integral of the vehicle-Z rate minus the gyro bias; the bias is measured while stationary (PAW3395 |Delta| <= nav_still_paw_counts and SQUAL >= nav_still_min_squal; | |a| - 1 g | < nav_still_acc_g; |gyro - bias| < nav_still_gyro_dps; all for nav_still_hold_ms); the yaw is held while stationary'],
+        ['note', 'roll_deg (right side down positive) and pitch_deg (nose up positive): complementary filter; reference only because cornering and braking accelerations disturb them'],
+        ['note', 'nav_flags bit0 = uncalibrated (no stop yet); bit1 = stationary (yaw held; bias updating); bit2 = stationary conditions met in this tick; bit3 = IMU gap in this tick (not integrated); bit4 = IMU stale; bit5 = no IMU; bit6 = first record after a yaw reset; bit7 = gyro saturated; bit8 = roll/pitch from the gyro only; bit9 = PAW3395 read error or low SQUAL'],
+        ['note', 'nav_reset_count = +1 per yaw reset (START and YAW 0); nav_imu_sequence = newest IMU frame used; nav_imu_gaps = IMU gaps since the last reset'],
+      );
+    }
+    const head = [meta.map((row) => '# ' + row.join(',')).join('\n') + '\n'];
     const gapLines = this.gaps.slice(0, MAX_GAPS_IN_CSV).map((g) => '# gap,' + g.fromSeq + ',' + g.count);
     if (this.gaps.length > MAX_GAPS_IN_CSV) gapLines.push('# gap_list_truncated,' + this.gaps.length);
-    if (gapLines.length) parts.push(gapLines.join('\n') + '\n');
-    parts.push('sequence,timestamp_us,elapsed_ms,squal,x_raw,y_raw,x_processed,y_processed,packet_sequence,motion,flags' +
-      (imu ? ',' + IMU_CSV_COLUMNS : '') + '\n');
-
-    const { xSlope, xIntercept, ySlope, yIntercept } = scaling;
-    let rows = [];
-    const flush = () => {
-      if (rows.length >= 20000) {
-        parts.push(rows.join('\n') + '\n');
-        rows = [];
-      }
-    };
-    let j = 0; // next IMU frame
-    const emitImuOnly = (k) => { rows.push(PAW_CSV_EMPTY + ',' + this.imuCsv(k, sum.firstTs) + ','); flush(); };
-    for (let k = 0; k < this.count; k++) {
-      const [c, i] = this.at(k);
-      const x = c.x[i];
-      const y = c.y[i];
-      let row = c.seq[i] + ',' + c.ts[i] + ',' + ((c.ts[i] - sum.firstTs) / 1000).toFixed(3) + ',' + c.q[i] + ',' +
-        x + ',' + y + ',' + csvNumber(x * xSlope + xIntercept) + ',' + csvNumber(y * ySlope + yIntercept) + ',' +
-        c.p[i] + ',' + c.m[i] + ',' + c.f[i];
-      if (imu) {
-        // Frames read in earlier ticks that have no PAW3395 row, then this tick's frames.
-        while (j < this.imuCount && this.imuTick(j) < c.seq[i]) emitImuOnly(j++);
-        const first = j;
-        while (j < this.imuCount && this.imuTick(j) === c.seq[i]) j++;
-        for (let m = first; m < j - 1; m++) emitImuOnly(m);
-        row += j > first ? ',' + this.imuCsv(j - 1, sum.firstTs) + ',' + (j - first) : ',' + IMU_CSV_EMPTY + ',0';
-      }
-      rows.push(row);
-      flush();
-    }
-    if (imu) {
-      while (j < this.imuCount) emitImuOnly(j++);
-    }
-    if (rows.length) parts.push(rows.join('\n') + '\n');
+    if (gapLines.length) head.push(gapLines.join('\n') + '\n');
+    head.push('sequence,timestamp_us,elapsed_ms,squal,x_raw,y_raw,x_processed,y_processed,packet_sequence,motion,flags' +
+      (imu ? ',' + IMU_CSV_COLUMNS : '') + (nav ? ',' + NAV_CSV_COLUMNS : '') + '\n');
+    const parts = head.concat(body);
 
     const hz = sum.acquisitionHz === null ? 'NA' : sum.acquisitionHz.toFixed(2);
     const name = 'paw3395_' + stampForFile(this.startedAt) + '_N' + this.count + '_' + hz + 'Hz.csv';
@@ -868,6 +1105,29 @@ function onPacket(packet) {
   if (packet.imu.length) {
     for (const f of imuTracker.accept(packet.imu)) onImuFrame(f);
   }
+  if (packet.nav.length) {
+    for (const r of navTracker.accept(packet.nav)) onNavRecord(r);
+  }
+}
+
+function onNavGap(fromSeq, count) {
+  recorder.onNavGap(count);
+  logLine('ヨー記録の欠落（受信）: seq ' + fromSeq + ' から ' + count + ' 件（ESP32 側の計算は継続）');
+}
+
+let lastNav = null;
+let lastNavAt = 0;
+function onNavRecord(r) {
+  if (lastNav && (r.flags & NAV_FLAG_RESET) && r.resetCount !== lastNav.resetCount) {
+    logLine('ヨー角を 0° にリセットしました（reset_count ' + r.resetCount + '）');
+  }
+  if (lastNav && (lastNav.flags & NAV_FLAG_UNCALIBRATED) && !(r.flags & NAV_FLAG_UNCALIBRATED)) {
+    logLine('ジャイロのゼロ点を測定しました（バイアス Z ' + r.biasZ.toFixed(3) + ' °/s）');
+  }
+  navRing.push(r);
+  recorder.pushNav(r);
+  lastNav = r;
+  lastNavAt = performance.now();
 }
 
 function onImuGap(fromSeq, count) {
@@ -919,8 +1179,10 @@ function onHello(hello) {
   }
   $('chipSynthetic').classList.toggle('hidden', !hello.synthetic);
   imuConv.configure(hello.imu);
+  navInfo = hello.nav || null;
   const hasImu = !!hello.imu;
   document.querySelectorAll('.imu-only').forEach((el) => el.classList.toggle('hidden', !hasImu));
+  document.querySelectorAll('.nav-only').forEach((el) => el.classList.toggle('hidden', !navInfo));
   if (hasImu) {
     const i = hello.imu;
     logLine(i.present
@@ -956,6 +1218,15 @@ function onStatus(status) {
     $('dImuClock').textContent = status.imu_tick_ns.toFixed(1) + ' ns/LSB（公称 39062.5、' +
       ((status.imu_tick_ns / 39062.5 - 1) * 1e6).toFixed(0) + ' ppm）';
     $('dImuBacklog').textContent = status.imu_backlog + ' / ' + status.imu_ring_lost;
+  }
+  if (status.nav_next_seq !== undefined) {
+    const b = status.nav_bias_dps;
+    $('dNavBias').textContent = 'X ' + b[0].toFixed(3) + ' / Y ' + b[1].toFixed(3) + ' / Z ' + b[2].toFixed(3) + ' °/s' +
+      (status.nav_calibrated ? '' : '（未測定）');
+    $('dNavStill').textContent = status.nav_still_periods + ' 回 / ' +
+      (status.nav_stationary ? '停止中' : status.nav_last_still_ms < 0 ? '未検出' : (status.nav_last_still_ms / 1000).toFixed(1) + ' s 前');
+    $('dNavGaps').textContent = status.nav_gap_ticks + ' / ' + status.nav_resets;
+    $('dNavBacklog').textContent = status.nav_backlog + ' / ' + status.nav_ring_lost;
   }
 }
 
@@ -1032,6 +1303,7 @@ const link = {
     } else {
       tracker.resetForBoot(hello.boot_id);
       imuTracker.resetForBoot();
+      navTracker.resetForBoot();
       logLine('接続: boot_id=' + hello.boot_id + '、周期 ' + hello.period_us + ' us、' +
         hello.packet_samples + ' サンプル/パケット、ESP32 保持 ' + hello.ring_samples + ' サンプル');
     }
@@ -1039,9 +1311,13 @@ const link = {
     if (from !== null) {
       command.from = from;
       if (hello.imu && imuTracker.nextSeq !== null) command.imu_from = imuTracker.nextSeq;
+      if (hello.nav && navTracker.nextSeq !== null) command.nav_from = navTracker.nextSeq;
     }
     this.ws.send(JSON.stringify(command));
     this.setState('open');
+  },
+  send(command) {
+    if (this.ws && this.state === 'open') this.ws.send(JSON.stringify(command));
   },
   setState(state) {
     this.state = state;
@@ -1321,6 +1597,8 @@ const charts = {
   q: new TimeSeriesChart($('cvSqual'), '#3fb950'),
   acc: new TimeSeriesChart($('cvAcc'), '#58a6ff'),
   gyr: new TimeSeriesChart($('cvGyr'), '#58a6ff'),
+  yaw: new TimeSeriesChart($('cvYaw'), '#f0883e'),
+  tilt: new TimeSeriesChart($('cvTilt'), '#58a6ff'),
 };
 const AXIS_COLORS = ['#ff7b72', '#3fb950', '#58a6ff'];
 const trajView = new TrajectoryView($('cvXY'));
@@ -1335,12 +1613,14 @@ function logLine(text) {
 function clearDisplay() {
   ring.clear();
   imuRing.clear();
+  navRing.clear();
   traj.reset();
   stats.reset();
   sampleTimes.length = 0;
   imuTimes.length = 0;
   lastSample = null;
   lastImu = null;
+  lastNav = null;
 }
 
 function unitLabels() {
@@ -1382,6 +1662,22 @@ function drawCharts() {
     charts.gyr.draw({
       title: '角速度（Z = ヨー、右旋回が正）', unit: '°/s', windowS: ui.windowS, zeroLine: true, tEnd,
       source: imuRing, series: axisSeries(3), format: (v) => fmtFixed(v, 1),
+    });
+  }
+  if (navInfo) {
+    charts.yaw.draw({
+      title: 'ヨー角（リセットからの累積、右旋回が正）', unit: '°', windowS: ui.windowS, zeroLine: true, tEnd,
+      source: navRing, series: [{ label: 'ヨー', color: '#f0883e', value: (i) => navRing.v[0][i] }],
+      format: (v) => fmtFixed(v, 2),
+    });
+    charts.tilt.draw({
+      title: 'ロール・ピッチ（参考値：旋回・加減速中は不正確）', unit: '°', windowS: ui.windowS, zeroLine: true, tEnd,
+      source: navRing,
+      series: [
+        { label: 'ロール', color: AXIS_COLORS[0], value: (i) => navRing.v[2][i] },
+        { label: 'ピッチ', color: AXIS_COLORS[1], value: (i) => navRing.v[3][i] },
+      ],
+      format: (v) => fmtFixed(v, 2),
     });
   }
 }
@@ -1444,6 +1740,7 @@ function updateDom() {
     chip.className = 'chip ok';
   }
   if (imuConv.info) updateImuDom();
+  if (navInfo) updateNavDom();
 
   const phys = ui.mode === 'phys';
   statCells('sX', stats.x, phys ? scaling.xSlope : null, scaling.xIntercept);
@@ -1469,6 +1766,40 @@ function updateDom() {
 let lastChartDraw = 0;
 let lastTrajDraw = 0;
 let lastDom = 0;
+function updateNavDom() {
+  const r = lastNav;
+  const fresh = r && performance.now() - lastNavAt <= 2000;
+  $('mYaw').textContent = r ? wrapDeg(r.yaw).toFixed(1) + '°' : '-';
+  $('mYawNote').textContent = r
+    ? '累積 ' + r.yaw.toFixed(1) + '° / ' + r.rate.toFixed(1) + ' °/s'
+    : '右旋回が正、リセットで 0°';
+  $('mCal').textContent = !r ? '-'
+    : r.flags & NAV_FLAG_NO_IMU ? 'IMU なし'
+    : r.flags & NAV_FLAG_UNCALIBRATED ? '未測定'
+    : r.flags & NAV_FLAG_STATIONARY ? '停止中・補正' : '測定済';
+  $('mCal').parentElement.classList.toggle('alert', !!r && !!(r.flags & (NAV_FLAG_UNCALIBRATED | NAV_FLAG_NO_IMU)));
+  $('mCalNote').textContent = r
+    ? 'バイアス Z ' + r.biasZ.toFixed(3) + ' °/s / 欠落 ' + r.gaps + (r.flags & NAV_FLAG_STILL ? ' / 静止条件 OK' : '')
+    : 'ジャイロのゼロ点';
+
+  const chip = $('chipYaw');
+  if (!fresh) {
+    chip.textContent = 'ヨー: データなし';
+    chip.className = 'chip nav-only';
+  } else if (r.flags & NAV_FLAG_NO_IMU) {
+    chip.textContent = 'ヨー: IMU なし';
+    chip.className = 'chip nav-only bad';
+  } else if (r.flags & NAV_FLAG_UNCALIBRATED) {
+    chip.textContent = 'ヨー: 未校正（車を静止させてください）';
+    chip.className = 'chip nav-only warn';
+  } else if (r.flags & NAV_FLAG_STATIONARY) {
+    chip.textContent = 'ヨー: 停止中（ゼロ点補正）';
+    chip.className = 'chip nav-only ok';
+  } else {
+    chip.textContent = 'ヨー: 計測中';
+    chip.className = 'chip nav-only ok';
+  }
+}
 function updateImuDom() {
   const hz = imuHz();
   const odr = imuConv.info.odr_hz;
@@ -1484,19 +1815,19 @@ function updateImuDom() {
   const chip = $('chipImu');
   if (!imuConv.present) {
     chip.textContent = 'IMU: 未検出';
-    chip.className = 'chip bad';
+    chip.className = 'chip imu-only bad';
   } else if (!f || performance.now() - lastImuAt > 2000) {
     chip.textContent = 'IMU: データなし';
-    chip.className = 'chip';
+    chip.className = 'chip imu-only';
   } else if (f.flags & IMU_FLAG_SYNTHETIC) {
     chip.textContent = 'IMU: テストデータ';
-    chip.className = 'chip warn';
+    chip.className = 'chip imu-only warn';
   } else if (f.flags & (IMU_FLAG_ACC_SATURATED | IMU_FLAG_GYR_SATURATED)) {
     chip.textContent = 'IMU: レンジ飽和';
-    chip.className = 'chip bad';
+    chip.className = 'chip imu-only bad';
   } else {
     chip.textContent = 'IMU: 稼働中';
-    chip.className = 'chip ok';
+    chip.className = 'chip imu-only ok';
   }
 }
 function frame(now) {
@@ -1536,6 +1867,7 @@ function updateButtons() {
   $('btnStart').disabled = recording || link.state !== 'open';
   $('btnStop').disabled = !recording;
   $('btnExport').disabled = recorder.state !== 'stopped' || recorder.count === 0;
+  $('btnYawReset').disabled = link.state !== 'open';
   $('chipRec').classList.toggle('hidden', !recording);
 }
 
@@ -1549,7 +1881,8 @@ function updateRecordingMetric() {
     return;
   }
   time.textContent = sum ? fmtDuration(sum.duration) : '0:00';
-  const bytes = recorder.count * RECORD_BYTES_PER_SAMPLE + recorder.imuCount * RECORD_IMU_BYTES_PER_FRAME;
+  const bytes = recorder.count * RECORD_BYTES_PER_SAMPLE + recorder.imuCount * RECORD_IMU_BYTES_PER_FRAME +
+    recorder.navCount * RECORD_NAV_BYTES_PER_RECORD;
   const mb = (bytes / 1048576).toFixed(1);
   const state = recorder.state === 'recording' ? '記録中' : '停止' + (recorder.exported ? '（CSV 出力済）' : '（未出力）');
   info.textContent = state + ' ' + recorder.count.toLocaleString() + ' 件' +
@@ -1568,8 +1901,9 @@ $('btnStart').onclick = () => {
   stats.reset();
   traj.reset();
   recorder.start();
+  if (navInfo) link.send({ cmd: 'reset_yaw' });
   updateButtons();
-  logLine('START: 記録開始（統計と軌跡をリセット）');
+  logLine('START: 記録開始（統計と軌跡' + (navInfo ? '、ヨー角' : '') + 'をリセット）');
 };
 $('btnStop').onclick = () => {
   recorder.stop('user');
@@ -1586,7 +1920,12 @@ $('btnReset').onclick = () => {
   clearDisplay();
   tracker.resetCounters();
   imuTracker.resetCounters();
+  navTracker.resetCounters();
   logLine('RESET: グラフ・軌跡・統計・欠落カウンタをクリアしました（記録データは保持）');
+};
+$('btnYawReset').onclick = () => {
+  link.send({ cmd: 'reset_yaw' });
+  logLine('YAW 0: ヨー角のリセットを要求しました');
 };
 window.addEventListener('beforeunload', (event) => {
   if (recorder.state === 'recording' || (recorder.state === 'stopped' && !recorder.exported)) {

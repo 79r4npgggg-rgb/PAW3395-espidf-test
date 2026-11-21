@@ -81,8 +81,12 @@ esp_err_t imu_logger_init(const imu_logger_config_t *config);
 
 bool imu_logger_present(void);
 
-/** Read the BMI270 FIFO.  Call from the sampling task once per tick. */
-void imu_logger_poll(uint32_t tick_sequence);
+/**
+ * Read the BMI270 FIFO.  Call from the sampling task once per tick.  Returns the
+ * number of frames stored by this call; *frames (if not NULL) points to them
+ * until the next call.
+ */
+size_t imu_logger_poll(uint32_t tick_sequence, const imu_frame_t **frames);
 
 /** Same cursor semantics as motion_logger_read(). */
 size_t imu_logger_read(uint32_t *cursor, imu_frame_t *frames, size_t max_frames, uint32_t *lost);

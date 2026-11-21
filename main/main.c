@@ -12,11 +12,22 @@
 #include "motion_logger.h"
 #include "motion_webserver.h"
 #include "motion_wifi.h"
+#include "nav_logger.h"
 #include "paw3395.h"
 #include "raw_web.h"
 #include "sd_logger.h"
 
 static const char *TAG = "paw3395_test";
+
+#if CONFIG_PAW3395_TEST_PHASE_IMU_MONITOR
+/* Runs in the PAW3395 sampling task right after each PAW3395 read. */
+static void imu_monitor_tick(const motion_sample_t *sample)
+{
+    const imu_frame_t *frames = NULL;
+    const size_t count = imu_logger_poll(sample->sequence, &frames);
+    nav_logger_update(sample, frames, count);
+}
+#endif
 
 static void wait_forever(void)
 {
@@ -188,7 +199,33 @@ void app_main(void)
         imu_ok = imu_logger_init(&imu_config) == ESP_OK;
     }
 
-    /* The sampling task reads the PAW3395 and then drains the BMI270 FIFO every period. */
+    imu_logger_info_t imu_info;
+    imu_logger_get_info(&imu_info);
+    const nav_logger_config_t nav_config = {
+        .yaw = {
+            .still_gyro_dps = (float)CONFIG_PAW3395_YAW_STILL_GYRO_MDPS / 1000.0f,
+            .still_acc_g = (float)CONFIG_PAW3395_YAW_STILL_ACC_MG / 1000.0f,
+            .still_paw_counts = CONFIG_PAW3395_YAW_STILL_PAW_COUNTS,
+            .still_min_squal = CONFIG_PAW3395_YAW_STILL_MIN_SQUAL,
+            .still_hold_us = CONFIG_PAW3395_YAW_STILL_HOLD_MS * 1000U,
+#if CONFIG_PAW3395_YAW_STILL_CORRECTION
+            .still_correction = true,
+#else
+            .still_correction = false,
+#endif
+            .bias_tau_s = (float)CONFIG_PAW3395_YAW_BIAS_TAU_MS / 1000.0f,
+            .tilt_tau_s = (float)CONFIG_PAW3395_YAW_TILT_TAU_MS / 1000.0f,
+            .tilt_acc_gate_g = (float)CONFIG_PAW3395_YAW_TILT_GATE_MG / 1000.0f,
+            .imu_period_us = imu_ok && imu_info.odr_hz > 0 ? 1000000U / imu_info.odr_hz : 10000U,
+        },
+        .ring_samples = CONFIG_PAW3395_NAV_RING_SAMPLES,
+    };
+    esp_err_t err = nav_logger_init(&nav_config);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "yaw estimate unavailable (%s); raw data streaming continues", esp_err_to_name(err));
+    }
+
+    /* The sampling task reads the PAW3395, drains the BMI270 FIFO and updates the yaw every period. */
     const motion_logger_config_t logger_config = {
         .period_ms = CONFIG_PAW3395_MONITOR_SAMPLE_PERIOD_MS,
         .ring_samples = CONFIG_PAW3395_MONITOR_RING_SAMPLES,
@@ -197,7 +234,7 @@ void app_main(void)
 #else
         .synthetic = false,
 #endif
-        .tick_hook = imu_ok ? imu_logger_poll : NULL,
+        .tick_hook = imu_monitor_tick,
     };
     ESP_ERROR_CHECK(motion_logger_start(&sensor, &logger_config));
     ESP_ERROR_CHECK(motion_wifi_start());
@@ -209,10 +246,11 @@ void app_main(void)
     };
     ESP_ERROR_CHECK(motion_webserver_start(&web_config));
 
-    /* Serial check of the IMU: one summary line per second. */
+    /* Serial check of the IMU and the yaw: summary lines once per second. */
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(1000));
         imu_logger_log_summary();
+        nav_logger_log_summary();
     }
 #else
 #error "Select a PAW3395 test phase in menuconfig"

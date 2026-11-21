@@ -279,4 +279,80 @@ config PAW3395_IMU_RING_SAMPLES
 
 endmenu
 
+menu "Yaw estimation (phase 6)"
+    depends on PAW3395_TEST_PHASE_IMU_MONITOR
+
+config PAW3395_YAW_STILL_GYRO_MDPS
+    int "Stationary: angular rate below (milli-deg/s)"
+    range 100 20000
+    default 2000
+    help
+        The car counts as stationary only while the bias-corrected angular
+        rate (length of the X/Y/Z vector) of every IMU frame is below this,
+        together with the acceleration and PAW3395 conditions below.  Raise
+        it if the yaw never gets calibrated because the raw gyro offset of
+        the BMI270 is larger (the page and the log show "uncalibrated").
+
+config PAW3395_YAW_STILL_ACC_MG
+    int "Stationary: | |acceleration| - 1 g | below (milli-g)"
+    range 5 500
+    default 50
+
+config PAW3395_YAW_STILL_PAW_COUNTS
+    int "Stationary: PAW3395 |Delta_X| and |Delta_Y| at most (counts per read)"
+    range 0 100
+    default 1
+
+config PAW3395_YAW_STILL_MIN_SQUAL
+    int "Stationary: PAW3395 SQUAL at least"
+    range 0 255
+    default 20
+    help
+        A lifted or blinded PAW3395 reports Delta 0, which must not be taken
+        as standing still.
+
+config PAW3395_YAW_STILL_HOLD_MS
+    int "Stationary: all conditions held for (ms)"
+    range 50 10000
+    default 500
+
+config PAW3395_YAW_STILL_CORRECTION
+    bool "Correct the gyro drift at every stop (not only the first)"
+    default y
+    help
+        Yes: every stop re-measures the gyro bias and holds the yaw (start-up
+        calibration plus correction while driving).  No: only the first stop
+        after power-on measures the bias.
+
+config PAW3395_YAW_BIAS_TAU_MS
+    int "Bias update time constant for later stops (ms)"
+    range 0 60000
+    default 2000
+    help
+        A stop of length T moves the bias estimate by T / (T + tau) towards
+        the mean rate measured during the stop.  0 replaces it outright.  The
+        first stop after power-on always replaces it.
+
+config PAW3395_YAW_TILT_TAU_MS
+    int "Roll/pitch complementary filter time constant (ms)"
+    range 50 60000
+    default 1000
+
+config PAW3395_YAW_TILT_GATE_MG
+    int "Roll/pitch: use the accelerometer only if | |a| - 1 g | below (milli-g)"
+    range 0 1000
+    default 100
+
+config PAW3395_NAV_RING_SAMPLES
+    int "Yaw records kept on the ESP32"
+    range 256 8192
+    default 1024
+    help
+        Rounded up to a power of two; 40 bytes each in internal RAM.  One
+        record per PAW3395 sample, so 1024 is about 10 s of resume history at
+        100 Hz.  The yaw itself keeps being computed on the ESP32 during a
+        longer Wi-Fi outage; only the records sent to the page are lost.
+
+endmenu
+
 endmenu

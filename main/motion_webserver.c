@@ -1,6 +1,7 @@
 #include "motion_webserver.h"
 
 #include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,6 +22,7 @@
 #include "motion_logger.h"
 #include "motion_protocol.h"
 #include "motion_wifi.h"
+#include "nav_logger.h"
 
 #if (CONFIG_PAW3395_TEST_PHASE_WIFI_MONITOR || CONFIG_PAW3395_TEST_PHASE_IMU_MONITOR) && !CONFIG_HTTPD_WS_SUPPORT
 #error "Phases 5 and 6 need CONFIG_HTTPD_WS_SUPPORT (selected automatically by their menu entries)"
@@ -31,6 +33,8 @@
 
 #define SENDER_TASK_PRIORITY 5
 #define SENDER_TASK_STACK    6144
+/* Phase 6 formats larger hello/status messages (IMU and yaw fields) on this stack. */
+#define SENDER_TASK_STACK_IMU 8192
 #define STATUS_INTERVAL_US   1000000
 /* Packets sent back-to-back per wake-up while catching up after a stall. */
 #define MAX_PACKETS_PER_WAKE 8
@@ -69,6 +73,8 @@ typedef struct {
     uint32_t request_from;
     bool request_imu_from_valid;
     uint32_t request_imu_from;
+    bool request_nav_from_valid;
+    uint32_t request_nav_from;
 } ws_client_t;
 
 static httpd_handle_t s_server;
@@ -153,34 +159,47 @@ static esp_err_t no_content_handler(httpd_req_t *request)
     return httpd_resp_send(request, NULL, 0);
 }
 
+/* Value of "<key>":<unsigned> in a command, if present. */
+static bool parse_u32_field(const char *text, const char *key, uint32_t *value)
+{
+    const char *field = strstr(text, key);
+    if (field == NULL) {
+        return false;
+    }
+    const char *digits = field + strlen(key);
+    char *end = NULL;
+    const unsigned long parsed = strtoul(digits, &end, 10);
+    if (end == digits) {
+        return false;
+    }
+    *value = (uint32_t)parsed;
+    return true;
+}
+
 static void handle_command(int fd, const char *text)
 {
+    if (strstr(text, "\"cmd\":\"reset_yaw\"") != NULL) {
+        bool current;
+        portENTER_CRITICAL(&s_client_lock);
+        current = s_client.fd == fd;
+        portEXIT_CRITICAL(&s_client_lock);
+        if (current && imu_enabled()) {
+            nav_logger_request_reset();
+            ESP_LOGI(TAG, "yaw reset requested by the browser");
+        }
+        return;
+    }
     if (strstr(text, "\"cmd\":\"stream\"") == NULL) {
         ESP_LOGW(TAG, "ignored WebSocket command: %s", text);
         return;
     }
-    stream_request_t request = STREAM_REQUEST_LIVE;
     uint32_t from = 0;
-    bool imu_from_valid = false;
+    const stream_request_t request =
+        parse_u32_field(text, "\"from\":", &from) ? STREAM_REQUEST_FROM : STREAM_REQUEST_LIVE;
     uint32_t imu_from = 0;
-    const char *from_text = strstr(text, "\"from\":");
-    if (from_text != NULL) {
-        char *end = NULL;
-        const unsigned long value = strtoul(from_text + 7, &end, 10);
-        if (end != from_text + 7) {
-            request = STREAM_REQUEST_FROM;
-            from = (uint32_t)value;
-        }
-    }
-    const char *imu_text = strstr(text, "\"imu_from\":");
-    if (imu_text != NULL) {
-        char *end = NULL;
-        const unsigned long value = strtoul(imu_text + 11, &end, 10);
-        if (end != imu_text + 11) {
-            imu_from_valid = true;
-            imu_from = (uint32_t)value;
-        }
-    }
+    const bool imu_from_valid = parse_u32_field(text, "\"imu_from\":", &imu_from);
+    uint32_t nav_from = 0;
+    const bool nav_from_valid = parse_u32_field(text, "\"nav_from\":", &nav_from);
 
     portENTER_CRITICAL(&s_client_lock);
     if (s_client.fd == fd) {
@@ -188,6 +207,8 @@ static void handle_command(int fd, const char *text)
         s_client.request_from = from;
         s_client.request_imu_from_valid = imu_from_valid;
         s_client.request_imu_from = imu_from;
+        s_client.request_nav_from_valid = nav_from_valid;
+        s_client.request_nav_from = nav_from;
     }
     portEXIT_CRITICAL(&s_client_lock);
 }
@@ -338,21 +359,45 @@ static void format_imu_hello(char *out, size_t capacity)
              info.axes_right_handed ? "true" : "false", info.ring_samples, imu_logger_next_sequence());
 }
 
+static void format_nav_hello(char *out, size_t capacity)
+{
+    out[0] = '\0';
+    if (!imu_enabled()) {
+        return;
+    }
+    yaw_config_t c;
+    nav_logger_get_config(&c);
+    nav_logger_stats_t stats;
+    nav_logger_get_stats(&stats);
+    snprintf(out, capacity,
+             ",\"nav\":{\"record_size\":%d,\"ring_samples\":%" PRIu32 ",\"next_seq\":%" PRIu32 ","
+             "\"still_gyro_dps\":%.3f,\"still_acc_g\":%.3f,\"still_paw_counts\":%d,\"still_min_squal\":%d,"
+             "\"still_hold_ms\":%" PRIu32 ",\"still_correction\":%s,\"bias_tau_ms\":%" PRIu32 ","
+             "\"tilt_tau_ms\":%" PRIu32 ",\"tilt_gate_g\":%.3f}",
+             MOTION_PROTOCOL_NAV_RECORD_SIZE, stats.ring_samples, stats.next_sequence,
+             (double)c.still_gyro_dps, (double)c.still_acc_g, c.still_paw_counts, c.still_min_squal,
+             c.still_hold_us / 1000U, c.still_correction ? "true" : "false",
+             (uint32_t)lroundf(c.bias_tau_s * 1000.0f), (uint32_t)lroundf(c.tilt_tau_s * 1000.0f),
+             (double)c.tilt_acc_gate_g);
+}
+
 static esp_err_t send_hello(const ws_target_t *target)
 {
     motion_logger_stats_t stats;
     motion_logger_get_stats(&stats);
     char imu[400];
     format_imu_hello(imu, sizeof(imu));
-    char json[896];
+    char nav[400];
+    format_nav_hello(nav, sizeof(nav));
+    char json[1400];
     const int length = snprintf(
         json, sizeof(json),
         "{\"type\":\"hello\",\"protocol\":%d,\"firmware\":\"%s\","
         "\"boot_id\":\"%08" PRIx32 "\",\"period_us\":%" PRIu32 ",\"packet_samples\":%" PRIu32 ","
-        "\"ring_samples\":%" PRIu32 ",\"synthetic\":%s,\"next_seq\":%" PRIu32 ",\"ssid\":\"%s\"%s}",
+        "\"ring_samples\":%" PRIu32 ",\"synthetic\":%s,\"next_seq\":%" PRIu32 ",\"ssid\":\"%s\"%s%s}",
         protocol_version(), firmware_name(), s_boot_id, s_config.sample_period_ms * 1000U,
         s_config.samples_per_packet, stats.ring_samples, s_config.synthetic ? "true" : "false",
-        stats.next_sequence, s_ssid_json, imu);
+        stats.next_sequence, s_ssid_json, imu, nav);
     if (length < 0 || length >= (int)sizeof(json)) {
         return ESP_ERR_INVALID_SIZE;
     }
@@ -366,6 +411,8 @@ typedef struct {
     uint32_t backlog;
     uint32_t imu_ring_lost;
     uint32_t imu_backlog;
+    uint32_t nav_ring_lost;
+    uint32_t nav_backlog;
 } session_counters_t;
 
 static void format_imu_status(char *out, size_t capacity, const session_counters_t *session)
@@ -390,6 +437,26 @@ static void format_imu_status(char *out, size_t capacity, const session_counters
              session->imu_backlog, session->imu_ring_lost);
 }
 
+static void format_nav_status(char *out, size_t capacity, const session_counters_t *session)
+{
+    out[0] = '\0';
+    if (!imu_enabled()) {
+        return;
+    }
+    nav_logger_stats_t nav;
+    nav_logger_get_stats(&nav);
+    const uint32_t now_us = (uint32_t)esp_timer_get_time();
+    const long last_still_ms = nav.have_still ? (long)((now_us - nav.last_still_us) / 1000U) : -1L;
+    snprintf(out, capacity,
+             ",\"nav_next_seq\":%" PRIu32 ",\"nav_calibrated\":%s,\"nav_stationary\":%s,"
+             "\"nav_bias_dps\":[%.4f,%.4f,%.4f],\"nav_still_periods\":%" PRIu32 ",\"nav_last_still_ms\":%ld,"
+             "\"nav_gap_ticks\":%" PRIu32 ",\"nav_resets\":%" PRIu32 ",\"nav_backlog\":%" PRIu32 ","
+             "\"nav_ring_lost\":%" PRIu32,
+             nav.next_sequence, nav.calibrated ? "true" : "false", nav.stationary ? "true" : "false",
+             (double)nav.bias_dps[0], (double)nav.bias_dps[1], (double)nav.bias_dps[2], nav.still_periods,
+             last_still_ms, nav.imu_gap_ticks, nav.resets, session->nav_backlog, session->nav_ring_lost);
+}
+
 static esp_err_t send_status(const ws_target_t *target, const session_counters_t *session)
 {
     motion_logger_stats_t stats;
@@ -399,8 +466,10 @@ static esp_err_t send_status(const ws_target_t *target, const session_counters_t
     motion_wifi_get_link(&stations, &rssi);
     char imu[512];
     format_imu_status(imu, sizeof(imu), session);
+    char nav[384];
+    format_nav_status(nav, sizeof(nav), session);
 
-    char json[1200];
+    char json[1600];
     const int length = snprintf(
         json, sizeof(json),
         "{\"type\":\"status\",\"boot_id\":\"%08" PRIx32 "\",\"uptime_ms\":%" PRIu64 ","
@@ -409,14 +478,14 @@ static esp_err_t send_status(const ws_target_t *target, const session_counters_t
         "\"max_read_us\":%" PRIu32 ",\"late_reads\":%" PRIu32 ",\"read_errors\":%" PRIu32 ","
         "\"backlog\":%" PRIu32 ",\"ring_lost\":%" PRIu32 ",\"packets\":%" PRIu32 ","
         "\"send_failures\":%" PRIu32 ",\"stations\":%d,\"rssi_dbm\":%d,"
-        "\"free_heap\":%u,\"min_free_heap\":%u%s}",
+        "\"free_heap\":%u,\"min_free_heap\":%u%s%s}",
         s_boot_id, (uint64_t)esp_timer_get_time() / 1000U, stats.next_sequence,
         stats.window_samples, stats.window_us, stats.window_motion_samples,
         stats.window_min_period_us, stats.window_max_period_us, stats.window_max_read_us,
         stats.late_reads, stats.read_errors, session->backlog, session->ring_lost,
         session->packets, session->send_failures, stations, rssi,
         (unsigned int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-        (unsigned int)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL), imu);
+        (unsigned int)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL), imu, nav);
     if (length < 0 || length >= (int)sizeof(json)) {
         return ESP_ERR_INVALID_SIZE;
     }
@@ -435,6 +504,7 @@ static void sender_task(void *arg)
     static uint8_t packet[IMU_BUILD ? MOTION_PROTOCOL_MAX_IMU_PACKET_SIZE : MOTION_PROTOCOL_MAX_PACKET_SIZE];
     static motion_sample_t samples[MOTION_PROTOCOL_MAX_SAMPLES];
     static imu_frame_t imu_frames[IMU_BUILD ? MOTION_PROTOCOL_MAX_IMU_FRAMES : 1];
+    static nav_sample_t nav_records[IMU_BUILD ? MOTION_PROTOCOL_MAX_NAV_RECORDS : 1];
     const uint32_t period_us = s_config.sample_period_ms * 1000U;
     const TickType_t interval = pdMS_TO_TICKS(s_config.sample_period_ms * s_config.samples_per_packet);
 
@@ -448,6 +518,7 @@ static void sender_task(void *arg)
     bool failed = false;
     uint32_t cursor = 0;
     uint32_t imu_cursor = 0;
+    uint32_t nav_cursor = 0;
     uint32_t packet_sequence = 0;
     session_counters_t session = {0};
     int64_t next_status_us = 0;
@@ -489,6 +560,7 @@ static void sender_task(void *arg)
         if (client.request == STREAM_REQUEST_LIVE) {
             cursor = motion_logger_next_sequence();
             imu_cursor = imu_enabled() ? imu_logger_next_sequence() : 0;
+            nav_cursor = imu_enabled() ? nav_logger_next_sequence() : 0;
             streaming = true;
         } else if (client.request == STREAM_REQUEST_FROM) {
             /* motion_logger_read() clamps a stale or future cursor and reports skipped samples. */
@@ -496,6 +568,8 @@ static void sender_task(void *arg)
             imu_cursor = !imu_enabled()                ? 0
                          : client.request_imu_from_valid ? client.request_imu_from
                                                          : imu_logger_next_sequence();
+            /* Navigation records share the PAW3395 sequence numbers. */
+            nav_cursor = client.request_nav_from_valid ? client.request_nav_from : client.request_from;
             streaming = true;
         }
 
@@ -505,16 +579,19 @@ static void sender_task(void *arg)
                 const size_t count = motion_logger_read(&cursor, samples, MOTION_PROTOCOL_MAX_SAMPLES, &lost);
                 session.ring_lost += lost;
                 size_t imu_count = 0;
+                size_t nav_count = 0;
                 if (imu_enabled()) {
                     imu_count = imu_logger_read(&imu_cursor, imu_frames, MOTION_PROTOCOL_MAX_IMU_FRAMES, &lost);
                     session.imu_ring_lost += lost;
+                    nav_count = nav_logger_read(&nav_cursor, nav_records, MOTION_PROTOCOL_MAX_NAV_RECORDS, &lost);
+                    session.nav_ring_lost += lost;
                 }
-                if (count == 0 && imu_count == 0) {
+                if (count == 0 && imu_count == 0 && nav_count == 0) {
                     break;
                 }
                 const size_t length = imu_enabled()
                     ? motion_protocol_encode_imu(packet, sizeof(packet), packet_sequence, period_us,
-                                                 samples, count, imu_frames, imu_count)
+                                                 samples, count, imu_frames, imu_count, nav_records, nav_count)
                     : motion_protocol_encode(packet, sizeof(packet), packet_sequence, period_us, samples, count);
                 const esp_err_t err = send_ws(&target, HTTPD_WS_TYPE_BINARY, packet, length);
                 if (err != ESP_OK) {
@@ -525,13 +602,15 @@ static void sender_task(void *arg)
                 }
                 ++packet_sequence;
                 ++session.packets;
-                if (count < MOTION_PROTOCOL_MAX_SAMPLES && imu_count < MOTION_PROTOCOL_MAX_IMU_FRAMES) {
+                if (count < MOTION_PROTOCOL_MAX_SAMPLES && imu_count < MOTION_PROTOCOL_MAX_IMU_FRAMES &&
+                    nav_count < MOTION_PROTOCOL_MAX_NAV_RECORDS) {
                     break;
                 }
             }
             session.backlog = motion_logger_next_sequence() - cursor;
             if (imu_enabled()) {
                 session.imu_backlog = imu_logger_next_sequence() - imu_cursor;
+                session.nav_backlog = nav_logger_next_sequence() - nav_cursor;
             }
         }
 
@@ -587,7 +666,8 @@ esp_err_t motion_webserver_start(const motion_webserver_config_t *config)
         }
     }
 
-    if (xTaskCreate(sender_task, "paw_ws_sender", SENDER_TASK_STACK, NULL, SENDER_TASK_PRIORITY,
+    if (xTaskCreate(sender_task, "paw_ws_sender", IMU_BUILD ? SENDER_TASK_STACK_IMU : SENDER_TASK_STACK, NULL,
+                    SENDER_TASK_PRIORITY,
                     NULL) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
