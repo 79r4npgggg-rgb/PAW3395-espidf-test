@@ -23,14 +23,8 @@ void yaw_estimator_init(yaw_estimator_t *est, const yaw_config_t *config)
 
 void yaw_estimator_reset(yaw_estimator_t *est)
 {
-    est->yaw_deg = 0.0;
-    est->tick_start_yaw_deg = 0.0;
-    est->tick_anchor_yaw_deg = 0.0;
-    est->tick_held_deg = 0.0;
-    /* A stop in progress must not roll the yaw back to a value from before the reset. */
-    est->candidate_yaw_deg = 0.0;
-    est->gaps = 0;
-    est->reset_flag = true;
+    /* Applied in the next end_tick(), so that the yaw is exactly 0 at that PAW3395 time. */
+    est->reset_pending = true;
 }
 
 double yaw_wrap_deg(double deg)
@@ -246,10 +240,17 @@ void yaw_estimator_end_tick(yaw_estimator_t *est, const yaw_paw_sample_t *paw, y
     update_stationary(est, paw, still);
 
     const double rate = est->have_frame ? (double)(est->last_gyr[2] - est->bias[2]) : 0.0;
-    double yaw = est->yaw_deg;
-    if (fresh && !est->stationary) {
-        yaw += rate * (double)since_frame_us * 1e-6;
+    /* Yaw of the newest frame carried to the PAW3395 time. */
+    const double carry = fresh && !est->stationary ? rate * (double)since_frame_us * 1e-6 : 0.0;
+    if (est->reset_pending) {
+        est->reset_pending = false;
+        est->yaw_deg = -carry;
+        /* A stop in progress must not roll the yaw back to a value from before the reset. */
+        est->candidate_yaw_deg = est->yaw_deg;
+        est->gaps = 0;
+        est->reset_flag = true;
     }
+    const double yaw = est->yaw_deg + carry;
 
     uint16_t flags = 0;
     if (!est->calibrated) flags |= YAW_FLAG_UNCALIBRATED;

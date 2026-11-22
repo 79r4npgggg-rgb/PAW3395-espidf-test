@@ -41,7 +41,7 @@
  *   5  uint8     PAW3395 sample count (0..64)
  *   6  uint8     IMU frame size in bytes (32)
  *   7  uint8     IMU frame count (0..64)
- *  16  uint8     navigation record size in bytes (40)
+ *  16  uint8     navigation record size in bytes (68)
  *  17  uint8     navigation record count (0..64)
  *  18  uint16    reserved (0)
  * The PAW3395 samples (same 16-byte layout as above) are followed by the IMU
@@ -59,7 +59,7 @@
  *  29  uint8     reserved (0)
  *  30  uint16    BMI270 samples lost just before this frame (FIFO overflow, I2C error)
  *
- * Navigation record (40 bytes, one per PAW3395 sample, computed on the ESP32):
+ * Navigation record (68 bytes, one per PAW3395 sample, computed on the ESP32):
  *   0  uint32    PAW3395 sample sequence of the tick
  *   4  uint32    timestamp in microseconds (that sample's)
  *   8  uint32    sequence of the newest IMU frame used
@@ -68,10 +68,20 @@
  *  20  float32   roll [deg] (reference only)
  *  24  float32   pitch [deg] (reference only)
  *  28  float32   gyro bias Z [deg/s]
- *  32  uint16    flags (YAW_FLAG_*)
+ *  32  uint16    flags (YAW_FLAG_*, NAV_FLAG_*)
  *  34  uint16    IMU gaps since the last reset
- *  36  uint8     reset count (+1 per yaw reset)
+ *  36  uint8     reset count (+1 per yaw/trajectory reset)
  *  37  uint8[3]  reserved (0)
+ *  40  float32   PAW3395 displacement in this read, road X [mm]
+ *  44  float32   PAW3395 displacement in this read, road Y [mm]
+ *  48  float32   PAW3395 position, road X [mm]
+ *  52  float32   PAW3395 position, road Y [mm]
+ *  56  float32   body centre position, road X [mm]
+ *  60  float32   body centre position, road Y [mm]
+ *  64  float32   PAW3395 path length since the last reset [mm]
+ * Road frame: X/Y = vehicle forward/right at the last reset, origin = body
+ * centre at the last reset (see trajectory.h).  Early phase 6 builds sent
+ * 40-byte records (up to offset 39).
  *
  * Protocol version 2 (early phase 6 builds) is version 3 without the
  * navigation block, with a 16-byte header.
@@ -82,7 +92,7 @@
 #define MOTION_PROTOCOL_HEADER_SIZE_IMU 20
 #define MOTION_PROTOCOL_SAMPLE_SIZE 16
 #define MOTION_PROTOCOL_IMU_FRAME_SIZE 32
-#define MOTION_PROTOCOL_NAV_RECORD_SIZE 40
+#define MOTION_PROTOCOL_NAV_RECORD_SIZE 68
 #define MOTION_PROTOCOL_MAX_SAMPLES 64
 #define MOTION_PROTOCOL_MAX_IMU_FRAMES 64
 #define MOTION_PROTOCOL_MAX_NAV_RECORDS 64

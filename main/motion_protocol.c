@@ -138,6 +138,13 @@ size_t motion_protocol_encode_imu(uint8_t *buffer, size_t capacity, uint32_t pac
         *out++ = 0;
         *out++ = 0;
         *out++ = 0;
+        out = put_f32(out, record->world_dx_mm);
+        out = put_f32(out, record->world_dy_mm);
+        out = put_f32(out, record->sensor_x_mm);
+        out = put_f32(out, record->sensor_y_mm);
+        out = put_f32(out, record->center_x_mm);
+        out = put_f32(out, record->center_y_mm);
+        out = put_f32(out, record->distance_mm);
     }
     return size;
 }

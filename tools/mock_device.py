@@ -23,6 +23,7 @@ import argparse
 import asyncio
 import base64
 import collections
+import gzip
 import hashlib
 import json
 import math
@@ -39,7 +40,7 @@ HEADER = struct.Struct("<2sBBBBHII")
 HEADER_IMU = struct.Struct("<2sBBBBBBIIBBH")
 SAMPLE = struct.Struct("<IIhhBBBB")
 IMU_FRAME = struct.Struct("<IIII3h3hBBH")
-NAV_RECORD = struct.Struct("<IIIfffffHHB3x")
+NAV_RECORD = struct.Struct("<IIIfffffHHB3x7f")
 MAX_SAMPLES = 64
 MAX_IMU_FRAMES = 64
 MAX_NAV_RECORDS = 64
@@ -58,9 +59,11 @@ YAW_FLAG_NO_IMU = 0x0020
 YAW_FLAG_RESET = 0x0040
 YAW_FLAG_TILT_GYRO_ONLY = 0x0100
 YAW_FLAG_PAW_INVALID = 0x0200
+NAV_FLAG_TRAJ_SKIPPED = 0x0400
 NAV_CONFIG = {"still_gyro_dps": 2.0, "still_acc_g": 0.05, "still_paw_counts": 1, "still_min_squal": 20,
               "still_hold_ms": 500, "still_correction": True, "bias_tau_ms": 2000, "tilt_tau_ms": 1000,
-              "tilt_gate_g": 0.1}
+              "tilt_gate_g": 0.1, "paw_axes": ["+X", "+Y"], "mount_x_mm": -180.0, "mount_y_mm": 0.0,
+              "offset_correction": True, "default_counts_per_m": 20000.0}
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
     ".css": "text/css; charset=utf-8",
@@ -92,6 +95,7 @@ class MockYaw:
         self.pitch = 0.0
         self.gaps = 0
         self.reset_flag = True
+        self.reset_pending = False
         self.reset_count = 0
         self.have_paw = False
         self.last_paw_us = 0
@@ -110,14 +114,8 @@ class MockYaw:
         self.tick_anchor = self.yaw
 
     def reset(self):
-        self.yaw = 0.0
-        self.tick_start_yaw = 0.0
-        self.tick_anchor = 0.0
-        self.tick_held = 0.0
-        self.cand_yaw = 0.0
-        self.gaps = 0
-        self.reset_flag = True
-        self.reset_count = (self.reset_count + 1) & 0xFF
+        # As yaw_estimator_reset(): applied in the next end_tick(), 0 at that PAW3395 time.
+        self.reset_pending = True
 
     def add(self, ts, acc, gyr, lost, imu_seq):
         rate = [gyr[i] - self.bias[i] for i in range(3)]
@@ -208,7 +206,15 @@ class MockYaw:
                              for i in range(3)]
                 self.calibrated = True
         rate = self.last_gyr[2] - self.bias[2] if self.have_frame else 0.0
-        yaw = self.yaw + (rate * since * 1e-6 if fresh and not self.stationary else 0.0)
+        carry = rate * since * 1e-6 if fresh and not self.stationary else 0.0
+        if self.reset_pending:
+            self.reset_pending = False
+            self.yaw = -carry
+            self.cand_yaw = self.yaw
+            self.gaps = 0
+            self.reset_flag = True
+            self.reset_count = (self.reset_count + 1) & 0xFF
+        yaw = self.yaw + carry
         flags = 0
         if not self.calibrated: flags |= YAW_FLAG_UNCALIBRATED
         if self.stationary: flags |= YAW_FLAG_STATIONARY
@@ -227,6 +233,46 @@ class MockYaw:
         self.last_paw_us = ts
         self.have_paw = True
         return record
+
+
+class MockTraj:
+    """Python rendition of main/trajectory.c (PAW3395 axes +X +Y)."""
+
+    def __init__(self):
+        self.counts_per_m = NAV_CONFIG["default_counts_per_m"]
+        self.scale_saved = False
+        self.mount = (NAV_CONFIG["mount_x_mm"], NAV_CONFIG["mount_y_mm"])
+        self.skipped_total = 0
+        self.reset()
+
+    def reset(self):
+        self.sx, self.sy = self.mount
+        self.dist = 0.0
+        self.last_yaw = None
+
+    def update(self, dx, dy, yaw_deg, yaw_valid):
+        psi = math.radians(yaw_deg)
+        wdx = wdy = 0.0
+        skipped = False
+        if yaw_valid:
+            k = 1000.0 / self.counts_per_m
+            bx, by = dx * k, dy * k
+            heading = 0.5 * ((self.last_yaw if self.last_yaw is not None else psi) + psi)
+            wdx = math.cos(heading) * bx - math.sin(heading) * by
+            wdy = math.sin(heading) * bx + math.cos(heading) * by
+            self.sx += wdx
+            self.sy += wdy
+            self.dist += math.hypot(bx, by)
+            self.last_yaw = psi
+        else:
+            skipped = dx != 0 or dy != 0
+            self.last_yaw = None
+        mx, my = self.mount
+        cx = self.sx - (math.cos(psi) * mx - math.sin(psi) * my)
+        cy = self.sy - (math.sin(psi) * mx + math.cos(psi) * my)
+        if skipped:
+            self.skipped_total += 1
+        return (wdx, wdy, self.sx, self.sy, cx, cy, self.dist), skipped
 
 
 class Sampler:
@@ -260,6 +306,7 @@ class Sampler:
             self.imu_max_per_poll = 0
             # One yaw record per PAW3395 sample (same sequence), as nav_logger.
             self.nav = MockYaw()
+            self.traj = MockTraj()
             self.nav_ring_samples = imu.nav_ring_samples
             self.nav_ring = [None] * self.nav_ring_samples
             self.nav_next_seq = 0
@@ -336,12 +383,22 @@ class Sampler:
             self.window.append(ts)
             self.next_seq += 1
             if self.imu:
+                self.imu_poll(seq)
                 if self.nav_reset_requested:
+                    # Same order as nav_logger: after the IMU frames, before the PAW3395 motion.
                     self.nav_reset_requested = False
                     self.nav.reset()
+                    self.traj.reset()
                     self.nav_resets += 1
-                self.imu_poll(seq)
+                    tdx = tdy = 0
+                else:
+                    tdx, tdy = dx, dy
                 record = self.nav.end_tick(seq, ts & 0xFFFFFFFF, dx, dy, squal)
+                yaw_valid = not (record[8] & (YAW_FLAG_NO_IMU | YAW_FLAG_IMU_STALE))
+                traj, skipped = self.traj.update(tdx, tdy, record[3], yaw_valid)
+                if skipped:
+                    record = record[:8] + (record[8] | NAV_FLAG_TRAJ_SKIPPED,) + record[9:]
+                record = record + traj
                 if record[8] & YAW_FLAG_STATIONARY:
                     if self.nav_last_still_us is None or ts - self.nav_last_still_us > 2 * self.period_us:
                         self.nav_still_periods += 1
@@ -479,6 +536,7 @@ class MockDevice:
         if path == "/":
             path = "/index.html"
         status, ctype, body = "404 Not Found", "text/plain", b"not found"
+        encoding = ""
         if path == "/api/info":
             info = {"firmware": self.firmware, "protocol": self.protocol, "boot_id": self.boot_id,
                     "uptime_ms": self.sampler.now_us() // 1000, "ssid": "PAW3395-MONITOR",
@@ -495,8 +553,12 @@ class MockDevice:
                 with open(file, "rb") as f:
                     body = f.read()
                 status, ctype = "200 OK", CONTENT_TYPES[ext]
-        writer.write(("HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nCache-Control: no-store\r\n"
-                      "Connection: close\r\n\r\n" % (status, ctype, len(body))).encode() + body)
+                if self.args.gzip:
+                    # Same delivery as the firmware (main/CMakeLists.txt, tools/gzip_asset.py).
+                    body = gzip.compress(body, compresslevel=9, mtime=0)
+                    encoding = "Content-Encoding: gzip\r\n"
+        writer.write(("HTTP/1.1 %s\r\nContent-Type: %s\r\n%sContent-Length: %d\r\nCache-Control: no-store\r\n"
+                      "Connection: close\r\n\r\n" % (status, ctype, encoding, len(body))).encode() + body)
         await writer.drain()
         writer.close()
 
@@ -522,9 +584,17 @@ class MockDevice:
                     writer.write(ws_frame(0xA, data))
                 elif opcode == 0x1:
                     message = json.loads(data.decode())
-                    if message.get("cmd") == "reset_yaw" and s.imu:
+                    if message.get("cmd") == "reset_nav" and s.imu:
                         s.nav_reset_requested = True
-                        print("yaw reset requested")
+                        print("yaw/trajectory reset requested")
+                    elif message.get("cmd") == "set_scale" and s.imu:
+                        value = float(message.get("counts_per_m", 0))
+                        if 100 <= value <= 1e7:
+                            s.traj.counts_per_m = value
+                            s.traj.scale_saved = True
+                            print("scale set to", value, "counts/m")
+                        else:
+                            print("rejected scale", value)
                     elif message.get("cmd") == "stream":
                         s.produce_until_now()
                         state["cursor"] = message.get("from", s.next_seq)
@@ -549,7 +619,8 @@ class MockDevice:
                             "gyr_lsb_per_dps": IMU_GYR_LSB_PER_DPS, "body_axes": ["+X", "-Y", "-Z"],
                             "right_handed": True, "ring_samples": s.imu_ring_samples, "next_seq": s.imu_next_seq}
             hello["nav"] = dict(NAV_CONFIG, record_size=NAV_RECORD.size, ring_samples=s.nav_ring_samples,
-                                next_seq=s.nav_next_seq)
+                                next_seq=s.nav_next_seq, counts_per_m=round(s.traj.counts_per_m, 2),
+                                scale_saved=s.traj.scale_saved)
         writer.write(ws_frame(0x1, json.dumps(hello).encode()))
         packet_seq = 0
         packets = 0
@@ -631,7 +702,9 @@ class MockDevice:
                                                   else (s.now_us() - s.nav_last_still_us) // 1000),
                             "nav_gap_ticks": s.nav_gap_ticks, "nav_resets": s.nav_resets,
                             "nav_backlog": 0 if state["nav_cursor"] is None else s.nav_next_seq - state["nav_cursor"],
-                            "nav_ring_lost": nav_ring_lost})
+                            "nav_ring_lost": nav_ring_lost,
+                            "nav_counts_per_m": round(s.traj.counts_per_m, 2),
+                            "nav_scale_saved": s.traj.scale_saved, "nav_traj_skipped": s.traj.skipped_total})
                     writer.write(ws_frame(0x1, json.dumps(status).encode()))
                 await writer.drain()
         except (ConnectionError, asyncio.IncompleteReadError):
@@ -662,6 +735,8 @@ async def main():
     parser.add_argument("--imu-ppm", type=float, default=3000,
                         help="BMI270 clock error vs ESP32 (makes some ticks read 0 or 2 frames)")
     parser.add_argument("--imu-lose-every", type=int, default=0)
+    parser.add_argument("--gzip", action="store_true",
+                        help="send the page gzip-compressed (Content-Encoding: gzip), as the firmware does")
     args = parser.parse_args()
     device = MockDevice(args)
     server = await asyncio.start_server(device.handle, args.host, args.port)

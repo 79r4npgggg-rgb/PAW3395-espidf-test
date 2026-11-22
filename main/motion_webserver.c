@@ -41,13 +41,13 @@
 
 static const char *TAG = "motion_web";
 
-/* Web files embedded by main/CMakeLists.txt (EMBED_FILES). */
-extern const uint8_t index_html_start[] asm("_binary_index_html_start");
-extern const uint8_t index_html_end[] asm("_binary_index_html_end");
-extern const uint8_t style_css_start[] asm("_binary_style_css_start");
-extern const uint8_t style_css_end[] asm("_binary_style_css_end");
-extern const uint8_t app_js_start[] asm("_binary_app_js_start");
-extern const uint8_t app_js_end[] asm("_binary_app_js_end");
+/* Web files, gzip-compressed and embedded by main/CMakeLists.txt; sent with Content-Encoding: gzip. */
+extern const uint8_t index_html_start[] asm("_binary_index_html_gz_start");
+extern const uint8_t index_html_end[] asm("_binary_index_html_gz_end");
+extern const uint8_t style_css_start[] asm("_binary_style_css_gz_start");
+extern const uint8_t style_css_end[] asm("_binary_style_css_gz_end");
+extern const uint8_t app_js_start[] asm("_binary_app_js_gz_start");
+extern const uint8_t app_js_end[] asm("_binary_app_js_gz_end");
 
 typedef struct {
     const uint8_t *start;
@@ -107,6 +107,7 @@ static esp_err_t static_file_handler(httpd_req_t *request)
 {
     const static_file_t *file = request->user_ctx;
     httpd_resp_set_type(request, file->content_type);
+    httpd_resp_set_hdr(request, "Content-Encoding", "gzip");
     httpd_resp_set_hdr(request, "Cache-Control", "no-store");
     return httpd_resp_send(request, (const char *)file->start, file->end - file->start);
 }
@@ -178,14 +179,26 @@ static bool parse_u32_field(const char *text, const char *key, uint32_t *value)
 
 static void handle_command(int fd, const char *text)
 {
-    if (strstr(text, "\"cmd\":\"reset_yaw\"") != NULL) {
-        bool current;
-        portENTER_CRITICAL(&s_client_lock);
-        current = s_client.fd == fd;
-        portEXIT_CRITICAL(&s_client_lock);
+    bool current;
+    portENTER_CRITICAL(&s_client_lock);
+    current = s_client.fd == fd;
+    portEXIT_CRITICAL(&s_client_lock);
+    if (strstr(text, "\"cmd\":\"reset_nav\"") != NULL) {
         if (current && imu_enabled()) {
             nav_logger_request_reset();
-            ESP_LOGI(TAG, "yaw reset requested by the browser");
+            ESP_LOGI(TAG, "yaw/trajectory reset requested by the browser");
+        }
+        return;
+    }
+    if (strstr(text, "\"cmd\":\"set_scale\"") != NULL) {
+        const char *field = strstr(text, "\"counts_per_m\":");
+        if (current && imu_enabled() && field != NULL) {
+            const char *digits = field + strlen("\"counts_per_m\":");
+            char *end = NULL;
+            const float value = strtof(digits, &end);
+            if (end == digits || nav_logger_set_counts_per_m(value) == ESP_ERR_INVALID_ARG) {
+                ESP_LOGW(TAG, "rejected PAW3395 scale: %s", text);
+            }
         }
         return;
     }
@@ -366,19 +379,25 @@ static void format_nav_hello(char *out, size_t capacity)
         return;
     }
     yaw_config_t c;
-    nav_logger_get_config(&c);
+    traj_config_t t;
+    nav_logger_get_config(&c, &t);
     nav_logger_stats_t stats;
     nav_logger_get_stats(&stats);
     snprintf(out, capacity,
              ",\"nav\":{\"record_size\":%d,\"ring_samples\":%" PRIu32 ",\"next_seq\":%" PRIu32 ","
              "\"still_gyro_dps\":%.3f,\"still_acc_g\":%.3f,\"still_paw_counts\":%d,\"still_min_squal\":%d,"
              "\"still_hold_ms\":%" PRIu32 ",\"still_correction\":%s,\"bias_tau_ms\":%" PRIu32 ","
-             "\"tilt_tau_ms\":%" PRIu32 ",\"tilt_gate_g\":%.3f}",
+             "\"tilt_tau_ms\":%" PRIu32 ",\"tilt_gate_g\":%.3f,"
+             "\"paw_axes\":[\"%c%c\",\"%c%c\"],\"mount_x_mm\":%.1f,\"mount_y_mm\":%.1f,\"offset_correction\":%s,"
+             "\"counts_per_m\":%.2f,\"scale_saved\":%s,\"default_counts_per_m\":%.2f}",
              MOTION_PROTOCOL_NAV_RECORD_SIZE, stats.ring_samples, stats.next_sequence,
              (double)c.still_gyro_dps, (double)c.still_acc_g, c.still_paw_counts, c.still_min_squal,
              c.still_hold_us / 1000U, c.still_correction ? "true" : "false",
              (uint32_t)lroundf(c.bias_tau_s * 1000.0f), (uint32_t)lroundf(c.tilt_tau_s * 1000.0f),
-             (double)c.tilt_acc_gate_g);
+             (double)c.tilt_acc_gate_g, t.paw_sign[0] < 0 ? '-' : '+', 'X' + t.paw_axis[0],
+             t.paw_sign[1] < 0 ? '-' : '+', 'X' + t.paw_axis[1], (double)t.mount_x_mm, (double)t.mount_y_mm,
+             t.offset_correction ? "true" : "false", (double)stats.counts_per_m, stats.scale_saved ? "true" : "false",
+             (double)t.counts_per_m);
 }
 
 static esp_err_t send_hello(const ws_target_t *target)
@@ -387,9 +406,9 @@ static esp_err_t send_hello(const ws_target_t *target)
     motion_logger_get_stats(&stats);
     char imu[400];
     format_imu_hello(imu, sizeof(imu));
-    char nav[400];
+    char nav[700];
     format_nav_hello(nav, sizeof(nav));
-    char json[1400];
+    char json[1800];
     const int length = snprintf(
         json, sizeof(json),
         "{\"type\":\"hello\",\"protocol\":%d,\"firmware\":\"%s\","
@@ -451,10 +470,12 @@ static void format_nav_status(char *out, size_t capacity, const session_counters
              ",\"nav_next_seq\":%" PRIu32 ",\"nav_calibrated\":%s,\"nav_stationary\":%s,"
              "\"nav_bias_dps\":[%.4f,%.4f,%.4f],\"nav_still_periods\":%" PRIu32 ",\"nav_last_still_ms\":%ld,"
              "\"nav_gap_ticks\":%" PRIu32 ",\"nav_resets\":%" PRIu32 ",\"nav_backlog\":%" PRIu32 ","
-             "\"nav_ring_lost\":%" PRIu32,
+             "\"nav_ring_lost\":%" PRIu32 ",\"nav_counts_per_m\":%.2f,\"nav_scale_saved\":%s,"
+             "\"nav_traj_skipped\":%" PRIu32,
              nav.next_sequence, nav.calibrated ? "true" : "false", nav.stationary ? "true" : "false",
              (double)nav.bias_dps[0], (double)nav.bias_dps[1], (double)nav.bias_dps[2], nav.still_periods,
-             last_still_ms, nav.imu_gap_ticks, nav.resets, session->nav_backlog, session->nav_ring_lost);
+             last_still_ms, nav.imu_gap_ticks, nav.resets, session->nav_backlog, session->nav_ring_lost,
+             (double)nav.counts_per_m, nav.scale_saved ? "true" : "false", nav.traj_skipped);
 }
 
 static esp_err_t send_status(const ws_target_t *target, const session_counters_t *session)
@@ -466,10 +487,10 @@ static esp_err_t send_status(const ws_target_t *target, const session_counters_t
     motion_wifi_get_link(&stations, &rssi);
     char imu[512];
     format_imu_status(imu, sizeof(imu), session);
-    char nav[384];
+    char nav[512];
     format_nav_status(nav, sizeof(nav), session);
 
-    char json[1600];
+    char json[1800];
     const int length = snprintf(
         json, sizeof(json),
         "{\"type\":\"status\",\"boot_id\":\"%08" PRIx32 "\",\"uptime_ms\":%" PRIu64 ","

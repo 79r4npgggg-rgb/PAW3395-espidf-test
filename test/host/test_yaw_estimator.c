@@ -314,7 +314,9 @@ static void test_reset(void)
     yaw_estimator_reset(&sim.est);
     sim_run(&sim, 0.01, &right);
     CHECK(sim.out.flags & YAW_FLAG_RESET, "reset flagged");
-    CHECK(fabs(sim.out.yaw_deg) < 1.5, "yaw restarts near 0: %.3f", sim.out.yaw_deg);
+    CHECK(fabs(sim.out.yaw_deg) < 1e-9, "yaw exactly 0 at the PAW3395 time of the reset: %.6f", sim.out.yaw_deg);
+    sim_run(&sim, 0.01, &right);
+    CHECK(fabs(sim.out.yaw_deg - 0.9) < 0.1, "turning on from 0: %.3f", sim.out.yaw_deg);
     CHECK(fabs(sim.out.bias_dps[2] - 0.8) < 0.03, "bias kept: %.4f", sim.out.bias_dps[2]);
 
     /* A reset inside a stop must not be undone when the stop is confirmed. */

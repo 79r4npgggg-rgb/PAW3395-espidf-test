@@ -11,6 +11,7 @@ const HEADER_SIZE_NAV = 20;
 const SAMPLE_SIZE = 16;
 const IMU_FRAME_SIZE = 32;
 const NAV_RECORD_SIZE = 40;
+const NAV_RECORD_SIZE_TRAJ = 68; // with the road-frame trajectory
 const FLAG_READ_ERROR = 0x01;
 const FLAG_SYNTHETIC = 0x02;
 const FLAG_LATE = 0x04;
@@ -31,6 +32,7 @@ const NAV_FLAG_RESET = 0x0040;
 const NAV_FLAG_GYRO_SATURATED = 0x0080;
 const NAV_FLAG_TILT_GYRO_ONLY = 0x0100;
 const NAV_FLAG_PAW_INVALID = 0x0200;
+const NAV_FLAG_TRAJ_SKIPPED = 0x0400;
 const U32 = 4294967296;
 
 function decodePacket(buffer) {
@@ -89,7 +91,7 @@ function decodePacket(buffer) {
   }
   const nav = new Array(navCount);
   for (let i = 0; i < navCount; i++, o += navSize) {
-    nav[i] = {
+    const r = {
       seq: view.getUint32(o, true),
       ts32: view.getUint32(o + 4, true),
       imuSeq: view.getUint32(o + 8, true),
@@ -101,8 +103,21 @@ function decodePacket(buffer) {
       flags: view.getUint16(o + 32, true),
       gaps: view.getUint16(o + 34, true),
       resetCount: view.getUint8(o + 36),
+      traj: null,
       packetSeq,
     };
+    if (navSize >= NAV_RECORD_SIZE_TRAJ) {
+      r.traj = {
+        dx: view.getFloat32(o + 40, true),
+        dy: view.getFloat32(o + 44, true),
+        sx: view.getFloat32(o + 48, true),
+        sy: view.getFloat32(o + 52, true),
+        cx: view.getFloat32(o + 56, true),
+        cy: view.getFloat32(o + 60, true),
+        dist: view.getFloat32(o + 64, true),
+      };
+    }
+    nav[i] = r;
   }
   return { version, packetSeq, periodUs, samples, imu, nav };
 }
@@ -568,6 +583,55 @@ function trajPoint(mode, sx, sy, sxdt, sydt, sdt) {
   return [scaling.xSlope * sxdt + scaling.xIntercept * sdt, scaling.ySlope * sydt + scaling.yIntercept * sdt];
 }
 
+// Road-frame trajectory computed on the ESP32 (protocol v3 records with 68 bytes):
+// body centre and PAW3395 positions in mm.  A yaw/trajectory reset starts it again.
+const roadTraj = {
+  t: new Float64Array(TRAJ_MAX_POINTS),
+  cx: new Float64Array(TRAJ_MAX_POINTS),
+  cy: new Float64Array(TRAJ_MAX_POINTS),
+  sx: new Float64Array(TRAJ_MAX_POINTS),
+  sy: new Float64Array(TRAJ_MAX_POINTS),
+  gap: new Uint8Array(TRAJ_MAX_POINTS),
+  count: 0,
+  stride: 1,
+  counter: 0,
+  pendingGap: false,
+  resetCount: null,
+  last: null, // newest record: { t, cx, cy, sx, sy, yaw, dist }
+  reset() {
+    this.count = 0;
+    this.stride = 1;
+    this.counter = 0;
+    this.pendingGap = false;
+    this.resetCount = null;
+    this.last = null;
+  },
+  add(r) {
+    if (!r.traj) return;
+    // A new origin: the flagged first record, or a changed count if that record was lost.
+    if ((r.flags & NAV_FLAG_RESET) || (this.resetCount !== null && r.resetCount !== this.resetCount)) this.reset();
+    this.resetCount = r.resetCount;
+    if (r.gapBefore > 0) this.pendingGap = true;
+    const p = { t: r.tsUs, cx: r.traj.cx, cy: r.traj.cy, sx: r.traj.sx, sy: r.traj.sy, yaw: r.yaw, dist: r.traj.dist };
+    this.last = p;
+    if (this.count > 0 && ++this.counter < this.stride && !this.pendingGap) return;
+    this.counter = 0;
+    if (this.count === TRAJ_MAX_POINTS) {
+      let j = 0;
+      for (let i = 0; i < this.count; i += 2, j++) {
+        this.t[j] = this.t[i]; this.cx[j] = this.cx[i]; this.cy[j] = this.cy[i];
+        this.sx[j] = this.sx[i]; this.sy[j] = this.sy[i]; this.gap[j] = this.gap[i] | this.gap[i + 1];
+      }
+      this.count = j;
+      this.stride *= 2;
+    }
+    const i = this.count++;
+    this.t[i] = p.t; this.cx[i] = p.cx; this.cy[i] = p.cy; this.sx[i] = p.sx; this.sy[i] = p.sy;
+    this.gap[i] = this.pendingGap ? 1 : 0;
+    this.pendingGap = false;
+  },
+};
+
 // ===================================================================
 // Statistics since the last reset
 // ===================================================================
@@ -705,7 +769,7 @@ const IMU_CSV_COLUMNS = 'imu_sequence,imu_timestamp_us,imu_elapsed_ms,imu_tick_s
 const PAW_CSV_EMPTY = ','.repeat(10); // 11 empty PAW3395 fields
 const IMU_CSV_EMPTY = ','.repeat(18); // 19 empty IMU fields (all IMU columns except imu_in_tick)
 
-const RECORD_NAV_BYTES_PER_RECORD = 31;
+const RECORD_NAV_BYTES_PER_RECORD = 59;
 function newNavChunk() {
   return {
     seq: new Uint32Array(RECORD_CHUNK),
@@ -718,11 +782,19 @@ function newNavChunk() {
     reset: new Uint8Array(RECORD_CHUNK),
     imuSeq: new Uint32Array(RECORD_CHUNK),
     gaps: new Uint16Array(RECORD_CHUNK),
+    // Road-frame trajectory [mm]: displacement, PAW3395, body centre, distance
+    tdx: new Float32Array(RECORD_CHUNK),
+    tdy: new Float32Array(RECORD_CHUNK),
+    tsx: new Float32Array(RECORD_CHUNK),
+    tsy: new Float32Array(RECORD_CHUNK),
+    tcx: new Float32Array(RECORD_CHUNK),
+    tcy: new Float32Array(RECORD_CHUNK),
+    tdist: new Float32Array(RECORD_CHUNK),
   };
 }
 const NAV_CSV_COLUMNS = 'yaw_deg,yaw_total_deg,yaw_rate_dps,roll_deg,pitch_deg,gyro_bias_z_dps,' +
   'nav_flags,nav_reset_count,nav_imu_sequence,nav_imu_gaps';
-const NAV_CSV_EMPTY = ','.repeat(9); // 10 empty navigation fields
+const TRAJ_CSV_COLUMNS = 'world_dx_mm,world_dy_mm,paw_x_mm,paw_y_mm,center_x_mm,center_y_mm,distance_mm';
 
 const recorder = {
   state: 'idle', // idle | recording | stopped
@@ -746,6 +818,7 @@ const recorder = {
   imuSensorLost: 0,
   // Navigation records (protocol v3 only), one per PAW3395 sample
   nav: null, // hello.nav captured at START
+  navTraj: false, // records carry the road-frame trajectory
   navChunks: [],
   navCount: 0,
   navLost: 0,
@@ -771,6 +844,8 @@ const recorder = {
     this.imuLost = 0;
     this.imuSensorLost = 0;
     this.nav = this.imu && deviceInfo.nav ? deviceInfo.nav : null;
+    this.navTraj = !!(this.nav && this.nav.record_size >= NAV_RECORD_SIZE_TRAJ);
+    this.scaleAtStart = this.navTraj ? this.nav.counts_per_m : null;
     this.navChunks = [];
     this.navCount = 0;
     this.navLost = 0;
@@ -855,6 +930,15 @@ const recorder = {
     c.reset[i] = r.resetCount;
     c.imuSeq[i] = r.imuSeq;
     c.gaps[i] = r.gaps;
+    if (r.traj) {
+      c.tdx[i] = r.traj.dx;
+      c.tdy[i] = r.traj.dy;
+      c.tsx[i] = r.traj.sx;
+      c.tsy[i] = r.traj.sy;
+      c.tcx[i] = r.traj.cx;
+      c.tcy[i] = r.traj.cy;
+      c.tdist[i] = r.traj.dist;
+    }
     this.navCount++;
   },
   onNavGap(count) {
@@ -866,9 +950,14 @@ const recorder = {
   navCsv(k) {
     const c = this.navChunks[Math.floor(k / RECORD_CHUNK)];
     const i = k % RECORD_CHUNK;
-    return wrapDeg(c.yaw[i]).toFixed(4) + ',' + c.yaw[i].toFixed(4) + ',' + c.rate[i].toFixed(3) + ',' +
+    let text = wrapDeg(c.yaw[i]).toFixed(4) + ',' + c.yaw[i].toFixed(4) + ',' + c.rate[i].toFixed(3) + ',' +
       c.roll[i].toFixed(3) + ',' + c.pitch[i].toFixed(3) + ',' + c.bias[i].toFixed(5) + ',' + c.f[i] + ',' +
       c.reset[i] + ',' + c.imuSeq[i] + ',' + c.gaps[i];
+    if (this.navTraj) {
+      text += ',' + c.tdx[i].toFixed(4) + ',' + c.tdy[i].toFixed(4) + ',' + c.tsx[i].toFixed(3) + ',' +
+        c.tsy[i].toFixed(3) + ',' + c.tcx[i].toFixed(3) + ',' + c.tcy[i].toFixed(3) + ',' + c.tdist[i].toFixed(3);
+    }
+    return text;
   },
   imuAt(k) {
     return [this.imuChunks[Math.floor(k / RECORD_CHUNK)], k % RECORD_CHUNK];
@@ -932,7 +1021,7 @@ const recorder = {
         rows = [];
       }
     };
-    const navEmpty = nav ? ',' + NAV_CSV_EMPTY : '';
+    const navEmpty = nav ? ','.repeat(this.navTraj ? 17 : 10) : '';
     let j = 0; // next IMU frame
     let n = 0; // next navigation record
     let navOrphans = 0;
@@ -969,7 +1058,7 @@ const recorder = {
 
     const meta = [
       ['PAW3395 Wireless Monitor CSV'],
-      ['csv_format_version', nav ? 3 : imu ? 2 : 1],
+      ['csv_format_version', this.navTraj ? 4 : nav ? 3 : imu ? 2 : 1],
       ['exported_at', isoLocal(new Date())],
       ['record_start_pc', isoLocal(this.startedAt)],
       ['record_stop_pc', this.stoppedAt ? isoLocal(this.stoppedAt) : ''],
@@ -1027,6 +1116,18 @@ const recorder = {
         ['nav_records_without_paw_row', navOrphans],
       );
     }
+    if (this.navTraj) {
+      meta.push(
+        ['traj_counts_per_m_at_start', this.scaleAtStart],
+        ['traj_counts_per_m_at_export', nav.counts_per_m],
+        ['traj_scale_calibrated', nav.scale_saved],
+        ['traj_default_counts_per_m', nav.default_counts_per_m],
+        ['traj_paw_axes', nav.paw_axes.join(' ')],
+        ['traj_mount_x_mm', nav.mount_x_mm],
+        ['traj_mount_y_mm', nav.mount_y_mm],
+        ['traj_offset_correction', nav.offset_correction],
+      );
+    }
     meta.push(
       ['note', 'timestamp_us = ESP32 esp_timer microseconds since boot (monotonic; not wall-clock time)'],
       ['note', 'x_raw/y_raw = PAW3395 Delta_X/Delta_Y int16 counts accumulated since the previous read (BLE 0003/0004; BLE 0006/0007 = raw + 32768)'],
@@ -1051,7 +1152,15 @@ const recorder = {
         ['note', 'yaw = time integral of the vehicle-Z rate minus the gyro bias; the bias is measured while stationary (PAW3395 |Delta| <= nav_still_paw_counts and SQUAL >= nav_still_min_squal; | |a| - 1 g | < nav_still_acc_g; |gyro - bias| < nav_still_gyro_dps; all for nav_still_hold_ms); the yaw is held while stationary'],
         ['note', 'roll_deg (right side down positive) and pitch_deg (nose up positive): complementary filter; reference only because cornering and braking accelerations disturb them'],
         ['note', 'nav_flags bit0 = uncalibrated (no stop yet); bit1 = stationary (yaw held; bias updating); bit2 = stationary conditions met in this tick; bit3 = IMU gap in this tick (not integrated); bit4 = IMU stale; bit5 = no IMU; bit6 = first record after a yaw reset; bit7 = gyro saturated; bit8 = roll/pitch from the gyro only; bit9 = PAW3395 read error or low SQUAL'],
-        ['note', 'nav_reset_count = +1 per yaw reset (START and YAW 0); nav_imu_sequence = newest IMU frame used; nav_imu_gaps = IMU gaps since the last reset'],
+        ['note', 'nav_reset_count = +1 per yaw/trajectory reset (START and YAW・XY 0); nav_imu_sequence = newest IMU frame used; nav_imu_gaps = IMU gaps since the last reset'],
+      );
+    }
+    if (this.navTraj) {
+      meta.push(
+        ['note', 'trajectory (computed on the ESP32): road frame X/Y = vehicle forward/right at the last reset; origin = body centre at the last reset; mm'],
+        ['note', 'vehicle-frame PAW3395 displacement = sign * Delta[axis] per traj_paw_axes (vehicle X Y) * 1000 / counts_per_m; rotated by the mean yaw over the read: [dX dY] = [cos -sin; sin cos][dx dy]'],
+        ['note', 'world_dx_mm/world_dy_mm = PAW3395 displacement of this read; paw_x_mm/paw_y_mm = PAW3395 position; center_x_mm/center_y_mm = PAW3395 position - R(yaw) * (traj_mount_x_mm, traj_mount_y_mm); distance_mm = PAW3395 path length since the reset'],
+        ['note', 'nav_flags bit10 = this read was not added to the trajectory (PAW3395 read error or no yaw)'],
       );
     }
     const head = [meta.map((row) => '# ' + row.join(',')).join('\n') + '\n'];
@@ -1059,7 +1168,8 @@ const recorder = {
     if (this.gaps.length > MAX_GAPS_IN_CSV) gapLines.push('# gap_list_truncated,' + this.gaps.length);
     if (gapLines.length) head.push(gapLines.join('\n') + '\n');
     head.push('sequence,timestamp_us,elapsed_ms,squal,x_raw,y_raw,x_processed,y_processed,packet_sequence,motion,flags' +
-      (imu ? ',' + IMU_CSV_COLUMNS : '') + (nav ? ',' + NAV_CSV_COLUMNS : '') + '\n');
+      (imu ? ',' + IMU_CSV_COLUMNS : '') + (nav ? ',' + NAV_CSV_COLUMNS : '') +
+      (this.navTraj ? ',' + TRAJ_CSV_COLUMNS : '') + '\n');
     const parts = head.concat(body);
 
     const hz = sum.acquisitionHz === null ? 'NA' : sum.acquisitionHz.toFixed(2);
@@ -1119,12 +1229,13 @@ let lastNav = null;
 let lastNavAt = 0;
 function onNavRecord(r) {
   if (lastNav && (r.flags & NAV_FLAG_RESET) && r.resetCount !== lastNav.resetCount) {
-    logLine('ヨー角を 0° にリセットしました（reset_count ' + r.resetCount + '）');
+    logLine('ヨー角と軌跡を原点にリセットしました（reset_count ' + r.resetCount + '）');
   }
   if (lastNav && (lastNav.flags & NAV_FLAG_UNCALIBRATED) && !(r.flags & NAV_FLAG_UNCALIBRATED)) {
     logLine('ジャイロのゼロ点を測定しました（バイアス Z ' + r.biasZ.toFixed(3) + ' °/s）');
   }
   navRing.push(r);
+  roadTraj.add(r);
   recorder.pushNav(r);
   lastNav = r;
   lastNavAt = performance.now();
@@ -1163,9 +1274,29 @@ function onSample(s) {
   traj.add(s);
   stats.add(s);
   recorder.push(s);
+  calib.add(s);
   lastSample = s;
   lastSampleAt = performance.now();
 }
+
+// Distance calibration: PAW3395 counts summed in the browser since "測定開始".
+// Lost samples or read errors make the sum too small, so such a measurement is refused.
+const calib = {
+  active: false,
+  sx: 0,
+  sy: 0,
+  problem: null,
+  start() { this.active = true; this.sx = 0; this.sy = 0; this.problem = null; },
+  cancel(reason) { if (this.active) this.problem = reason; },
+  add(s) {
+    if (!this.active) return;
+    if (s.gapBefore > 0) this.problem = 'サンプル欠落（' + s.gapBefore + ' 件）';
+    if (s.flags & FLAG_READ_ERROR) this.problem = 'PAW3395 読出しエラー';
+    this.sx += s.x;
+    this.sy += s.y;
+  },
+  counts() { return Math.hypot(this.sx, this.sy); },
+};
 
 function onHello(hello) {
   deviceInfo = hello;
@@ -1175,14 +1306,23 @@ function onHello(hello) {
       logLine('ESP32 の再起動を検出したため記録を停止しました（記録済みデータは CSV 出力できます）');
     }
     logLine('ESP32 の再起動を検出: 連番と時刻がリセットされたため表示をクリアします');
+    calib.cancel('ESP32 の再起動');
     clearDisplay();
   }
   $('chipSynthetic').classList.toggle('hidden', !hello.synthetic);
   imuConv.configure(hello.imu);
   navInfo = hello.nav || null;
   const hasImu = !!hello.imu;
+  const hasTraj = !!(navInfo && navInfo.record_size >= NAV_RECORD_SIZE_TRAJ);
   document.querySelectorAll('.imu-only').forEach((el) => el.classList.toggle('hidden', !hasImu));
   document.querySelectorAll('.nav-only').forEach((el) => el.classList.toggle('hidden', !navInfo));
+  document.querySelectorAll('.traj-only').forEach((el) => el.classList.toggle('hidden', !hasTraj));
+  if (hasTraj) {
+    showScale(navInfo.counts_per_m, navInfo.scale_saved);
+    logLine('軌跡: PAW3395 軸 前=' + navInfo.paw_axes[0] + ' 右=' + navInfo.paw_axes[1] + '、取付位置 前 ' +
+      navInfo.mount_x_mm + ' mm・右 ' + navInfo.mount_y_mm + ' mm（中心補正 ' + (navInfo.offset_correction ? 'あり' : 'なし') +
+      '）、換算 ' + navInfo.counts_per_m.toFixed(1) + ' counts/m' + (navInfo.scale_saved ? '' : '（未校正: menuconfig の既定値）'));
+  }
   if (hasImu) {
     const i = hello.imu;
     logLine(i.present
@@ -1227,7 +1367,23 @@ function onStatus(status) {
       (status.nav_stationary ? '停止中' : status.nav_last_still_ms < 0 ? '未検出' : (status.nav_last_still_ms / 1000).toFixed(1) + ' s 前');
     $('dNavGaps').textContent = status.nav_gap_ticks + ' / ' + status.nav_resets;
     $('dNavBacklog').textContent = status.nav_backlog + ' / ' + status.nav_ring_lost;
+    if (status.nav_counts_per_m !== undefined) {
+      $('dTrajSkipped').textContent = String(status.nav_traj_skipped);
+      if (navInfo && (status.nav_counts_per_m !== navInfo.counts_per_m || status.nav_scale_saved !== navInfo.scale_saved)) {
+        navInfo.counts_per_m = status.nav_counts_per_m;
+        navInfo.scale_saved = status.nav_scale_saved;
+        logLine('ESP32 の換算係数: ' + status.nav_counts_per_m.toFixed(1) + ' counts/m' +
+          (status.nav_scale_saved ? '（保存済み）' : '（未保存）'));
+      }
+      showScale(status.nav_counts_per_m, status.nav_scale_saved);
+    }
   }
+}
+
+function showScale(countsPerM, saved) {
+  $('cScale').textContent = countsPerM.toFixed(1) + ' counts/m（' + (countsPerM / 1000).toFixed(3) + ' counts/mm）' +
+    (saved ? '' : ' 未校正');
+  $('cScale').classList.toggle('warn-text', !saved);
 }
 
 // ===================================================================
@@ -1515,32 +1671,68 @@ class TrajectoryView {
     this.fit = false;
     this.scale *= factor;
   }
+  // Sensor-frame trajectory accumulated in the browser (phase 5, and phase 6 on request).
   draw({ mode, hold, windowS, unit }) {
-    const { ctx, w, h } = fitCanvas(this.canvas);
-    ctx.clearRect(0, 0, w, h);
     const c = traj.cur;
     const current = trajPoint(mode, c.sx, c.sy, c.sxdt, c.sydt, c.sdt);
     let i0 = 0;
-    if (!hold && traj.count) {
-      const tMin = c.t - windowS * 1e6;
-      let lo = 0, hi = traj.count;
-      while (lo < hi) { const mid = (lo + hi) >> 1; if (traj.t[mid] < tMin) lo = mid + 1; else hi = mid; }
-      i0 = lo;
-    }
+    if (!hold && traj.count) i0 = lowerBoundT(traj.t, traj.count, c.t - windowS * 1e6);
     const stride = Math.max(1, Math.floor((traj.count - i0) / 20000));
     const pts = [];
     for (let i = i0; i < traj.count; i += stride) {
       pts.push(trajPoint(mode, traj.sx[i], traj.sy[i], traj.sxdt[i], traj.sydt[i], traj.sdt[i]));
     }
     pts.push(current);
-
+    this.render({
+      paths: [{ pts, gaps: null, color: '#58a6ff' }],
+      current, heading: null, sensor: null, unit,
+      legend: '↑ +X 前後   → +Y 左右   原点 ＋',
+      readout: 'X ' + fmtAuto(current[0]) + '  Y ' + fmtAuto(current[1]) + ' ' + unit,
+    });
+  }
+  // Road-frame trajectory computed on the ESP32: body centre and PAW3395, in mm.
+  drawRoad({ hold, windowS }) {
+    const r = roadTraj;
+    const last = r.last;
+    let i0 = 0;
+    if (!hold && r.count && last) i0 = lowerBoundT(r.t, r.count, last.t - windowS * 1e6);
+    const stride = Math.max(1, Math.floor((r.count - i0) / 20000));
+    const center = [], sensor = [], gaps = [];
+    for (let i = i0; i < r.count; i += stride) {
+      center.push([r.cx[i], r.cy[i]]);
+      sensor.push([r.sx[i], r.sy[i]]);
+      gaps.push(r.gap[i] === 1);
+    }
+    if (last) {
+      center.push([last.cx, last.cy]);
+      sensor.push([last.sx, last.sy]);
+      gaps.push(false);
+    }
+    const current = last ? [last.cx, last.cy] : [0, 0];
+    this.render({
+      paths: [
+        { pts: sensor, gaps, color: '#58a6ff', width: 1 },
+        { pts: center, gaps, color: '#f0883e', width: 1.8 },
+      ],
+      current, heading: last ? last.yaw : null, sensor: last ? [last.sx, last.sy] : null, unit: 'mm',
+      legend: '↑ +X 前（リセット時）  → +Y 右   ● 車体中心  ● PAW3395',
+      readout: last
+        ? '中心 X ' + last.cx.toFixed(1) + '  Y ' + last.cy.toFixed(1) + ' mm / 距離 ' + (last.dist / 1000).toFixed(3) + ' m'
+        : 'データなし',
+    });
+  }
+  render({ paths, current, heading, sensor, unit, legend, readout }) {
+    const { ctx, w, h } = fitCanvas(this.canvas);
+    ctx.clearRect(0, 0, w, h);
     // Screen: +X (front/back) points up, +Y (left/right) points right.
     let cx = current[0], cy = current[1];
     if (this.fit) {
       let minX = 0, maxX = 0, minY = 0, maxY = 0; // always include the origin
-      for (const [x, y] of pts) {
-        if (x < minX) minX = x; if (x > maxX) maxX = x;
-        if (y < minY) minY = y; if (y > maxY) maxY = y;
+      for (const path of paths) {
+        for (const [x, y] of path.pts) {
+          if (x < minX) minX = x; if (x > maxX) maxX = x;
+          if (y < minY) minY = y; if (y > maxY) maxY = y;
+        }
       }
       const span = Math.max(maxX - minX, maxY - minY, 1e-9);
       this.scale = Math.min(w, h) * 0.85 / span;
@@ -1566,26 +1758,57 @@ class TrajectoryView {
     ctx.strokeStyle = '#6e7681';
     ctx.beginPath(); ctx.moveTo(ox - 10, oy); ctx.lineTo(ox + 10, oy); ctx.moveTo(ox, oy - 10); ctx.lineTo(ox, oy + 10); ctx.stroke();
 
-    ctx.strokeStyle = '#58a6ff';
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    pts.forEach(([x, y], k) => (k ? ctx.lineTo(sx(y), sy(x)) : ctx.moveTo(sx(y), sy(x))));
-    ctx.stroke();
-    ctx.fillStyle = '#3fb950';
-    ctx.beginPath(); ctx.arc(sx(pts[0][1]), sy(pts[0][0]), 3.5, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = '#ff7b72';
-    ctx.beginPath(); ctx.arc(sx(current[1]), sy(current[0]), 5, 0, Math.PI * 2); ctx.fill();
+    for (const path of paths) {
+      if (!path.pts.length) continue;
+      ctx.strokeStyle = path.color;
+      ctx.lineWidth = path.width || 1.5;
+      ctx.beginPath();
+      path.pts.forEach(([x, y], k) => (k && !(path.gaps && path.gaps[k]) ? ctx.lineTo(sx(y), sy(x)) : ctx.moveTo(sx(y), sy(x))));
+      ctx.stroke();
+      ctx.fillStyle = '#3fb950';
+      ctx.beginPath(); ctx.arc(sx(path.pts[0][1]), sy(path.pts[0][0]), 3.5, 0, Math.PI * 2); ctx.fill();
+    }
+    if (sensor) {
+      // The car body from the centre to the PAW3395.
+      ctx.strokeStyle = '#8b949e';
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(sx(current[1]), sy(current[0])); ctx.lineTo(sx(sensor[1]), sy(sensor[0])); ctx.stroke();
+      ctx.fillStyle = '#58a6ff';
+      ctx.beginPath(); ctx.arc(sx(sensor[1]), sy(sensor[0]), 4, 0, Math.PI * 2); ctx.fill();
+    }
+    if (heading !== null) {
+      // Heading arrow: forward = (cos yaw, sin yaw) in road X/Y (yaw positive clockwise).
+      const a = heading * Math.PI / 180;
+      const px = sx(current[1]), py = sy(current[0]);
+      const fx = Math.sin(a), fy = -Math.cos(a); // screen direction of road (cos a, sin a)
+      ctx.fillStyle = '#ff7b72';
+      ctx.beginPath();
+      ctx.moveTo(px + fx * 14, py + fy * 14);
+      ctx.lineTo(px - fy * 6 - fx * 6, py + fx * 6 - fy * 6);
+      ctx.lineTo(px + fy * 6 - fx * 6, py - fx * 6 - fy * 6);
+      ctx.closePath();
+      ctx.fill();
+    } else {
+      ctx.fillStyle = '#ff7b72';
+      ctx.beginPath(); ctx.arc(sx(current[1]), sy(current[0]), 5, 0, Math.PI * 2); ctx.fill();
+    }
 
     ctx.font = '11px "Yu Gothic UI", "Segoe UI", sans-serif';
     ctx.fillStyle = '#8b949e';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
-    ctx.fillText('↑ +X 前後   → +Y 左右   原点 ＋', 6, 6);
+    ctx.fillText(legend, 6, 6);
     ctx.textBaseline = 'bottom';
     ctx.fillText('グリッド ' + fmtAuto(step) + ' ' + unit + (this.fit ? '（自動）' : ''), 6, h - 6);
     ctx.textAlign = 'right';
-    ctx.fillText('X ' + fmtAuto(current[0]) + '  Y ' + fmtAuto(current[1]) + ' ' + unit, w - 6, h - 6);
+    ctx.fillText(readout, w - 6, h - 6);
   }
+}
+// First index whose time is >= tMin in an increasing time array.
+function lowerBoundT(t, count, tMin) {
+  let lo = 0, hi = count;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (t[mid] < tMin) lo = mid + 1; else hi = mid; }
+  return lo;
 }
 
 // ===================================================================
@@ -1602,7 +1825,7 @@ const charts = {
 };
 const AXIS_COLORS = ['#ff7b72', '#3fb950', '#58a6ff'];
 const trajView = new TrajectoryView($('cvXY'));
-const ui = { mode: 'raw', windowS: 5 };
+const ui = { mode: 'raw', windowS: 5, trajFrame: 'road' };
 
 function logLine(text) {
   const log = $('log');
@@ -1614,6 +1837,7 @@ function clearDisplay() {
   ring.clear();
   imuRing.clear();
   navRing.clear();
+  roadTraj.reset();
   traj.reset();
   stats.reset();
   sampleTimes.length = 0;
@@ -1683,7 +1907,16 @@ function drawCharts() {
 }
 
 function drawTrajectory() {
-  trajView.draw({ mode: ui.mode, hold: $('chkHold').checked, windowS: ui.windowS, unit: unitLabels().traj });
+  const hold = $('chkHold').checked;
+  if (roadView()) {
+    trajView.drawRoad({ hold, windowS: ui.windowS });
+  } else {
+    trajView.draw({ mode: ui.mode, hold, windowS: ui.windowS, unit: unitLabels().traj });
+  }
+}
+// The ESP32 sends the road-frame trajectory (phase 6) and the road view is selected.
+function roadView() {
+  return !!(navInfo && navInfo.record_size >= NAV_RECORD_SIZE_TRAJ && ui.trajFrame === 'road');
 }
 
 function statCells(prefix, r, slope, intercept) {
@@ -1758,9 +1991,16 @@ function updateDom() {
   $('statsSince').textContent = stats.since ? stats.since.toLocaleTimeString() + ' から' : '';
   updateRecordingMetric();
   updateButtons();
-  $('xyNote').textContent = ui.mode === 'raw'
-    ? 'センサ座標系の累積変位（Delta の総和、counts）。車体のヨー角は補正していないため、旋回すると実際の走行軌跡とは異なります。軸の向き・符号は未確認の仮定です。'
-    : 'センサ座標系での物理量の時間積分 ∫(X, Y) dt。単位が「…/s」なら「…」の移動量です。ヨー角は補正していません。';
+  $('xyNote').textContent = roadView()
+    ? '路面座標系（リセット時の車体の前が +X、右が +Y、原点はリセット時の車体中心）。ESP32 が PAW3395 の移動量をヨー角で回転して積算。橙 = 車体中心、青 = PAW3395、▲ = 現在の向き。換算係数が未校正の間は長さが正しくありません。'
+    : ui.mode === 'raw'
+      ? 'センサ座標系の累積変位（Delta の総和、counts）。車体のヨー角は補正していないため、旋回すると実際の走行軌跡とは異なります。軸の向き・符号は未確認の仮定です。'
+      : 'センサ座標系での物理量の時間積分 ∫(X, Y) dt。単位が「…/s」なら「…」の移動量です。ヨー角は補正していません。';
+  if (calib.active) {
+    $('cCounts').textContent = 'X ' + calib.sx + ' / Y ' + calib.sy + '（合成 ' + Math.round(calib.counts()) + '） counts' +
+      (calib.problem ? ' — ' + calib.problem + 'のため無効' : '');
+    $('cCounts').classList.toggle('warn-text', !!calib.problem);
+  }
 }
 
 let lastChartDraw = 0;
@@ -1769,6 +2009,12 @@ let lastDom = 0;
 function updateNavDom() {
   const r = lastNav;
   const fresh = r && performance.now() - lastNavAt <= 2000;
+  if (r && r.traj) {
+    $('mPos').textContent = r.traj.cx.toFixed(0) + ' / ' + r.traj.cy.toFixed(0);
+    $('mPosNote').textContent = 'mm（車体中心）/ 距離 ' + (r.traj.dist / 1000).toFixed(2) + ' m' +
+      (r.flags & NAV_FLAG_TRAJ_SKIPPED ? ' / 積算停止中' : '');
+    $('mPos').parentElement.classList.toggle('alert', !!(r.flags & NAV_FLAG_TRAJ_SKIPPED) || !navInfo.scale_saved);
+  }
   $('mYaw').textContent = r ? wrapDeg(r.yaw).toFixed(1) + '°' : '-';
   $('mYawNote').textContent = r
     ? '累積 ' + r.yaw.toFixed(1) + '° / ' + r.rate.toFixed(1) + ' °/s'
@@ -1901,9 +2147,9 @@ $('btnStart').onclick = () => {
   stats.reset();
   traj.reset();
   recorder.start();
-  if (navInfo) link.send({ cmd: 'reset_yaw' });
+  if (navInfo) link.send({ cmd: 'reset_nav' });
   updateButtons();
-  logLine('START: 記録開始（統計と軌跡' + (navInfo ? '、ヨー角' : '') + 'をリセット）');
+  logLine('START: 記録開始（統計と軌跡' + (navInfo ? '、ESP32 のヨー角・軌跡原点' : '') + 'をリセット）');
 };
 $('btnStop').onclick = () => {
   recorder.stop('user');
@@ -1924,9 +2170,39 @@ $('btnReset').onclick = () => {
   logLine('RESET: グラフ・軌跡・統計・欠落カウンタをクリアしました（記録データは保持）');
 };
 $('btnYawReset').onclick = () => {
-  link.send({ cmd: 'reset_yaw' });
-  logLine('YAW 0: ヨー角のリセットを要求しました');
+  link.send({ cmd: 'reset_nav' });
+  logLine('YAW・XY 0: ESP32 のヨー角と軌跡原点のリセットを要求しました');
 };
+$('selTrajFrame').onchange = (e) => { ui.trajFrame = e.target.value; trajView.fit = true; };
+$('btnCalStart').onclick = () => {
+  calib.start();
+  logLine('距離校正: カウントの積算を開始しました。車をまっすぐ既知の距離だけ動かしてください');
+};
+$('btnCalApply').onclick = () => {
+  const distance = Number($('inCalDist').value.trim());
+  const counts = calib.counts();
+  if (calib.problem) {
+    logLine('距離校正: 測定中に' + calib.problem + 'があったため使えません。「測定開始」からやり直してください');
+    return;
+  }
+  if (!calib.active || !(distance > 0) || counts <= 0) {
+    logLine('距離校正: 「測定開始」のあと車を動かし、実際の移動距離 [mm] を入力してください');
+    return;
+  }
+  sendScale(counts / (distance / 1000), '測定 ' + Math.round(counts) + ' counts / ' + distance + ' mm');
+};
+$('btnCalSet').onclick = () => {
+  sendScale(Number($('inCountsPerM').value.trim()), '直接入力');
+};
+function sendScale(countsPerM, how) {
+  if (!(countsPerM >= 100 && countsPerM <= 1e7)) {
+    logLine('換算係数が範囲外です（100〜10000000 counts/m）: ' + countsPerM);
+    return;
+  }
+  if (!confirm('PAW3395 の換算係数を ' + countsPerM.toFixed(1) + ' counts/m（' + how + '）にして ESP32 に保存しますか？')) return;
+  link.send({ cmd: 'set_scale', counts_per_m: Number(countsPerM.toFixed(3)) });
+  logLine('換算係数の保存を要求しました: ' + countsPerM.toFixed(1) + ' counts/m（' + how + '）。次の読み取りから有効');
+}
 window.addEventListener('beforeunload', (event) => {
   if (recorder.state === 'recording' || (recorder.state === 'stopped' && !recorder.exported)) {
     event.preventDefault();
@@ -1938,7 +2214,15 @@ $('selWindow').onchange = (e) => { ui.windowS = Number(e.target.value); };
 $('btnZoomIn').onclick = () => trajView.zoom(1.5);
 $('btnZoomOut').onclick = () => trajView.zoom(1 / 1.5);
 $('btnFit').onclick = () => { trajView.fit = true; };
-$('btnTrajReset').onclick = () => { traj.reset(); logLine('軌跡をリセットしました'); };
+$('btnTrajReset').onclick = () => {
+  if (roadView()) {
+    link.send({ cmd: 'reset_nav' });
+    logLine('軌跡リセット: ESP32 のヨー角と軌跡原点のリセットを要求しました');
+  } else {
+    traj.reset();
+    logLine('軌跡をリセットしました');
+  }
+};
 
 loadScaling();
 bindScalingInputs();

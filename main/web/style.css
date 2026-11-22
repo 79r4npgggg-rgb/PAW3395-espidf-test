@@ -53,6 +53,9 @@ table.kv td { padding: .1rem 0; }
 .scaling { display: grid; grid-template-columns: auto 1fr 1fr; gap: .3rem .5rem; align-items: center; }
 .scaling input { width: 100%; }
 .scaling > span:nth-child(-n+3) { color: #9aa4b1; font-size: .8rem; }
+.calib { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; margin-top: .4rem; }
+.calib input { width: 7rem; }
+.warn-text { color: #e3b341; }
 
 pre#log { margin: 0; max-height: 180px; overflow: auto; white-space: pre-wrap; font: 12px Consolas, monospace; color: #c9d1d9; }
 

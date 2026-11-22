@@ -2,6 +2,7 @@
 #include <stdio.h>
 
 #include "esp_err.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -13,6 +14,7 @@
 #include "motion_webserver.h"
 #include "motion_wifi.h"
 #include "nav_logger.h"
+#include "nvs_flash.h"
 #include "paw3395.h"
 #include "raw_web.h"
 #include "sd_logger.h"
@@ -201,6 +203,30 @@ void app_main(void)
 
     imu_logger_info_t imu_info;
     imu_logger_get_info(&imu_info);
+    traj_config_t traj_config = {
+        .counts_per_m = (float)CONFIG_PAW3395_TRAJ_COUNTS_PER_M,
+        .paw_axis = {0, 1},
+        .paw_sign = {1, 1},
+        .mount_x_mm = (float)CONFIG_PAW3395_TRAJ_MOUNT_X_MM,
+        .mount_y_mm = (float)CONFIG_PAW3395_TRAJ_MOUNT_Y_MM,
+#if CONFIG_PAW3395_TRAJ_OFFSET_CORRECTION
+        .offset_correction = true,
+#else
+        .offset_correction = false,
+#endif
+    };
+    uint8_t paw_axis[2];
+    int8_t paw_sign[2];
+    if (traj_parse_axis(CONFIG_PAW3395_TRAJ_PAW_X, &paw_axis[0], &paw_sign[0]) &&
+        traj_parse_axis(CONFIG_PAW3395_TRAJ_PAW_Y, &paw_axis[1], &paw_sign[1]) && paw_axis[0] != paw_axis[1]) {
+        for (int i = 0; i < 2; ++i) {
+            traj_config.paw_axis[i] = paw_axis[i];
+            traj_config.paw_sign[i] = paw_sign[i];
+        }
+    } else {
+        ESP_LOGE(TAG, "invalid PAW3395 axis mapping \"%s\" \"%s\": use one of X and Y each, e.g. +X +Y; "
+                 "using +X +Y", CONFIG_PAW3395_TRAJ_PAW_X, CONFIG_PAW3395_TRAJ_PAW_Y);
+    }
     const nav_logger_config_t nav_config = {
         .yaw = {
             .still_gyro_dps = (float)CONFIG_PAW3395_YAW_STILL_GYRO_MDPS / 1000.0f,
@@ -218,14 +244,30 @@ void app_main(void)
             .tilt_acc_gate_g = (float)CONFIG_PAW3395_YAW_TILT_GATE_MG / 1000.0f,
             .imu_period_us = imu_ok && imu_info.odr_hz > 0 ? 1000000U / imu_info.odr_hz : 10000U,
         },
+        .traj = traj_config,
         .ring_samples = CONFIG_PAW3395_NAV_RING_SAMPLES,
     };
     esp_err_t err = nav_logger_init(&nav_config);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "yaw estimate unavailable (%s); raw data streaming continues", esp_err_to_name(err));
+        ESP_LOGE(TAG, "yaw/trajectory unavailable (%s); raw data streaming continues", esp_err_to_name(err));
+    } else {
+        /* Load the saved PAW3395 scale before the first read so no motion uses the default.
+         * motion_wifi_start() initialises NVS again later, which is harmless. */
+        esp_err_t nvs_err = nvs_flash_init();
+        if (nvs_err == ESP_ERR_NVS_NO_FREE_PAGES || nvs_err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+            nvs_err = nvs_flash_erase();
+            if (nvs_err == ESP_OK) {
+                nvs_err = nvs_flash_init();
+            }
+        }
+        if (nvs_err == ESP_OK) {
+            nav_logger_load_settings();
+        } else {
+            ESP_LOGE(TAG, "NVS unavailable (%s): the saved PAW3395 scale cannot be loaded", esp_err_to_name(nvs_err));
+        }
     }
 
-    /* The sampling task reads the PAW3395, drains the BMI270 FIFO and updates the yaw every period. */
+    /* The sampling task reads the PAW3395, drains the BMI270 FIFO and updates yaw and trajectory every period. */
     const motion_logger_config_t logger_config = {
         .period_ms = CONFIG_PAW3395_MONITOR_SAMPLE_PERIOD_MS,
         .ring_samples = CONFIG_PAW3395_MONITOR_RING_SAMPLES,
@@ -245,8 +287,10 @@ void app_main(void)
         .imu = true,
     };
     ESP_ERROR_CHECK(motion_webserver_start(&web_config));
+    ESP_LOGI(TAG, "free internal RAM after start-up: %u bytes",
+             (unsigned int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 
-    /* Serial check of the IMU and the yaw: summary lines once per second. */
+    /* Serial check of the IMU, the yaw and the trajectory: summary lines once per second. */
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(1000));
         imu_logger_log_summary();

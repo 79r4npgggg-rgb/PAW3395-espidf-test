@@ -31,6 +31,7 @@
   <div class="metric vec imu-only hidden"><span>角速度 X / Y / Z</span><b id="mGyr">-</b><small>°/s（車体座標）</small></div>
   <div class="metric nav-only hidden"><span>ヨー角</span><b id="mYaw">-</b><small id="mYawNote">右旋回が正、リセットで 0°</small></div>
   <div class="metric nav-only hidden"><span>ジャイロ補正</span><b id="mCal">-</b><small id="mCalNote">ジャイロのゼロ点</small></div>
+  <div class="metric vec traj-only hidden"><span>位置 X / Y（路面座標）</span><b id="mPos">-</b><small id="mPosNote">mm（車体中心）</small></div>
   <div class="metric"><span>記録時間</span><b id="mRecTime">-</b><small id="mRecInfo">未記録</small></div>
 </section>
 
@@ -44,7 +45,7 @@
     <button id="btnStop" class="danger" disabled title="記録を停止します">STOP</button>
     <button id="btnReset" title="グラフ・軌跡・統計・欠落カウンタをクリアします（記録データは消しません）">RESET</button>
     <button id="btnExport" disabled title="停止した記録の全サンプルを CSV で保存します">CSV EXPORT</button>
-    <button id="btnYawReset" class="nav-only hidden" disabled title="ESP32 のヨー角を 0° に戻します（START でも 0° に戻ります）">YAW 0</button>
+    <button id="btnYawReset" class="nav-only hidden" disabled title="ESP32 のヨー角を 0°、軌跡（路面座標）を原点に戻します（START でも戻ります）">YAW・XY 0</button>
   </div>
   <div class="group">
     <label>表示値
@@ -79,6 +80,10 @@
       <div class="panel-head">
         <h2>XY 移動軌跡</h2>
         <div class="tools">
+          <select id="selTrajFrame" class="traj-only hidden" title="ESP32 が計算した路面座標の軌跡か、ブラウザで積算したセンサ座標の軌跡か">
+            <option value="road" selected>路面座標（ESP32）</option>
+            <option value="sensor">センサ座標</option>
+          </select>
           <label title="オン: リセットからの全軌跡 / オフ: 時間幅の範囲のみ"><input type="checkbox" id="chkHold" checked> 保持</label>
           <button class="small" id="btnZoomIn" title="拡大">＋</button>
           <button class="small" id="btnZoomOut" title="縮小">－</button>
@@ -121,6 +126,24 @@
       <p class="note">物理量 = 生データ × 傾き + 切片。生データ（int16 counts、0003/0004 と同じ値）は変換で変わりません。設定はこのブラウザに保存されます。</p>
     </section>
 
+    <section class="panel traj-only hidden">
+      <h2>距離校正（ESP32 に保存）</h2>
+      <table class="kv">
+        <tr><th>ESP32 の換算係数</th><td id="cScale">-</td></tr>
+        <tr><th>測定開始からの PAW3395 カウント</th><td id="cCounts">-</td></tr>
+      </table>
+      <div class="calib">
+        <button class="small" id="btnCalStart" title="ここからの PAW3395 カウントをブラウザで積算します">測定開始</button>
+        <label>実際の移動距離 <input id="inCalDist" type="text" inputmode="decimal" placeholder="1000"> mm</label>
+        <button class="small" id="btnCalApply" title="カウント ÷ 距離 を換算係数として ESP32 に保存します">計算して保存</button>
+      </div>
+      <div class="calib">
+        <label>直接入力 <input id="inCountsPerM" type="text" inputmode="decimal"> counts/m</label>
+        <button class="small" id="btnCalSet">保存</button>
+      </div>
+      <p class="note">「測定開始」を押し、定規に沿って車をまっすぐ既知の距離（例 1000 mm）だけ押してから距離を入力し「計算して保存」。ESP32 の不揮発メモリに保存され、再起動後も使われます。次の読み取りから有効で、それまでの軌跡はそのまま残ります。</p>
+    </section>
+
     <section class="panel">
       <h2>ESP32 診断（1 秒ごと）</h2>
       <table class="kv" id="diag">
@@ -141,6 +164,7 @@
         <tr class="nav-only hidden"><th>停止検出 / 最後の停止</th><td id="dNavStill">-</td></tr>
         <tr class="nav-only hidden"><th>IMU 欠落ティック / ヨーリセット</th><td id="dNavGaps">-</td></tr>
         <tr class="nav-only hidden"><th>ヨー記録 未送信 / リング上書き欠落</th><td id="dNavBacklog">-</td></tr>
+        <tr class="traj-only hidden"><th>軌跡に加えなかった読み取り（起動から）</th><td id="dTrajSkipped">-</td></tr>
       </table>
     </section>
 

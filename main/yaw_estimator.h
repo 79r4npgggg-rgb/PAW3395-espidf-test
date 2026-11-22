@@ -91,6 +91,7 @@ typedef struct {
     bool calibrated;
     uint16_t gaps;
     bool reset_flag;
+    bool reset_pending;       /* yaw_estimator_reset() called; applied in the next end_tick() */
 
     /* Current tick. */
     uint32_t tick_frames;
@@ -119,7 +120,7 @@ typedef struct {
 
 void yaw_estimator_init(yaw_estimator_t *est, const yaw_config_t *config);
 
-/** Yaw back to 0 (the bias and its calibration are kept). */
+/** Yaw to 0 at the PAW3395 time of the next end_tick() (the bias and its calibration are kept). */
 void yaw_estimator_reset(yaw_estimator_t *est);
 
 void yaw_estimator_add_imu(yaw_estimator_t *est, const yaw_imu_sample_t *sample);

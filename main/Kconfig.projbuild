@@ -344,14 +344,63 @@ config PAW3395_YAW_TILT_GATE_MG
     default 100
 
 config PAW3395_NAV_RING_SAMPLES
-    int "Yaw records kept on the ESP32"
+    int "Yaw/trajectory records kept on the ESP32"
     range 256 8192
     default 1024
     help
-        Rounded up to a power of two; 40 bytes each in internal RAM.  One
+        Rounded up to a power of two; 68 bytes each in internal RAM.  One
         record per PAW3395 sample, so 1024 is about 10 s of resume history at
-        100 Hz.  The yaw itself keeps being computed on the ESP32 during a
-        longer Wi-Fi outage; only the records sent to the page are lost.
+        100 Hz.  The yaw and trajectory keep being computed on the ESP32
+        during a longer Wi-Fi outage; only the records sent to the page are
+        lost.
+
+endmenu
+
+menu "Trajectory (phase 6)"
+    depends on PAW3395_TEST_PHASE_IMU_MONITOR
+
+config PAW3395_TRAJ_PAW_X
+    string "PAW3395 axis pointing forward (vehicle +X)"
+    default "+X"
+    help
+        Which PAW3395 count axis, with sign, increases when the car moves
+        forward: +X -X +Y -Y.  Determine it with the push test in README.
+
+config PAW3395_TRAJ_PAW_Y
+    string "PAW3395 axis pointing right (vehicle +Y)"
+    default "+Y"
+    help
+        Which PAW3395 count axis, with sign, increases when the car moves to
+        its right.  A mirrored combination is possible for a downward-looking
+        sensor and is accepted.
+
+config PAW3395_TRAJ_COUNTS_PER_M
+    int "PAW3395 counts per metre (default until calibrated on the page)"
+    range 100 10000000
+    default 62992
+    help
+        Used until a calibration is saved from the monitor page (stored in
+        NVS, survives reboots and reflashing of the application).  62992
+        corresponds to 1600 counts per inch and is only a placeholder.
+
+config PAW3395_TRAJ_MOUNT_X_MM
+    int "PAW3395 position forward of the body centre (mm; negative = behind)"
+    range -2000 2000
+    default -180
+
+config PAW3395_TRAJ_MOUNT_Y_MM
+    int "PAW3395 position right of the body centre (mm; negative = left)"
+    range -2000 2000
+    default 0
+
+config PAW3395_TRAJ_OFFSET_CORRECTION
+    bool "Correct the trajectory to the body centre"
+    default y
+    help
+        Yes: the centre trajectory is the PAW3395 trajectory minus the rotated
+        mounting offset; the centre starts at the origin and the PAW3395 at
+        its offset.  No: both trajectories are the PAW3395 one, starting at
+        the origin.
 
 endmenu
 
