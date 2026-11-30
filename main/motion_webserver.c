@@ -23,6 +23,8 @@
 #include "motion_protocol.h"
 #include "motion_wifi.h"
 #include "nav_logger.h"
+#include "ride_height.h"
+#include "spur_speed.h"
 
 #if (CONFIG_PAW3395_TEST_PHASE_WIFI_MONITOR || CONFIG_PAW3395_TEST_PHASE_IMU_MONITOR) && !CONFIG_HTTPD_WS_SUPPORT
 #error "Phases 5 and 6 need CONFIG_HTTPD_WS_SUPPORT (selected automatically by their menu entries)"
@@ -33,8 +35,8 @@
 
 #define SENDER_TASK_PRIORITY 5
 #define SENDER_TASK_STACK    6144
-/* Phase 6 formats larger hello/status messages (IMU and yaw fields) on this stack. */
-#define SENDER_TASK_STACK_IMU 8192
+/* Phase 6 formats larger hello/status messages (IMU, yaw and chassis sensor fields) on this stack. */
+#define SENDER_TASK_STACK_IMU 9216
 #define STATUS_INTERVAL_US   1000000
 /* Packets sent back-to-back per wake-up while catching up after a stall. */
 #define MAX_PACKETS_PER_WAKE 8
@@ -177,6 +179,37 @@ static bool parse_u32_field(const char *text, const char *key, uint32_t *value)
     return true;
 }
 
+typedef enum {
+    FIELD_ABSENT,
+    FIELD_INVALID, /* present, but not a number (null, a string, ...) or not as required */
+    FIELD_OK,
+} field_state_t;
+
+/* "<key>":<number> in a command.  Parsed as double so that no fraction is rounded away. */
+static field_state_t number_field(const char *text, const char *key, double *value)
+{
+    const char *field = strstr(text, key);
+    if (field == NULL) {
+        return FIELD_ABSENT;
+    }
+    const char *digits = field + strlen(key);
+    char *end = NULL;
+    *value = strtod(digits, &end);
+    return end != digits && isfinite(*value) ? FIELD_OK : FIELD_INVALID;
+}
+
+/* "<key>":<whole number from min to max>; anything else present is invalid. */
+static field_state_t whole_field(const char *text, const char *key, uint32_t min, uint32_t max, uint32_t *value)
+{
+    double parsed = 0.0;
+    field_state_t state = number_field(text, key, &parsed);
+    if (state == FIELD_OK && !(parsed >= (double)min && parsed <= (double)max && parsed == floor(parsed))) {
+        state = FIELD_INVALID;
+    }
+    *value = state == FIELD_OK ? (uint32_t)parsed : 0;
+    return state;
+}
+
 static void handle_command(int fd, const char *text)
 {
     bool current;
@@ -199,6 +232,31 @@ static void handle_command(int fd, const char *text)
             if (end == digits || nav_logger_set_counts_per_m(value) == ESP_ERR_INVALID_ARG) {
                 ESP_LOGW(TAG, "rejected PAW3395 scale: %s", text);
             }
+        }
+        return;
+    }
+    if (strstr(text, "\"cmd\":\"set_ride\"") != NULL) {
+        double offset_mm = 0.0;
+        uint32_t window = 0;
+        const field_state_t offset = number_field(text, "\"offset_mm\":", &offset_mm);
+        const field_state_t avg = whole_field(text, "\"avg\":", 1, 64, &window);
+        /* A present but invalid field rejects the whole command; the setter checks the ranges. */
+        if (current && imu_enabled() &&
+            (offset == FIELD_INVALID || avg == FIELD_INVALID ||
+             ride_height_set(offset == FIELD_OK, (float)offset_mm, avg == FIELD_OK, window) == ESP_ERR_INVALID_ARG)) {
+            ESP_LOGW(TAG, "rejected ride height settings: %s", text);
+        }
+        return;
+    }
+    if (strstr(text, "\"cmd\":\"set_gear\"") != NULL) {
+        uint32_t ppr = 0;
+        double ratio = 0.0;
+        const field_state_t pulses = whole_field(text, "\"ppr\":", 1, SPUR_MAX_PULSES_PER_REV, &ppr);
+        const field_state_t gear = number_field(text, "\"ratio\":", &ratio);
+        if (current && imu_enabled() &&
+            (pulses == FIELD_INVALID || gear == FIELD_INVALID ||
+             spur_speed_set(pulses == FIELD_OK, ppr, gear == FIELD_OK, (float)ratio) == ESP_ERR_INVALID_ARG)) {
+            ESP_LOGW(TAG, "rejected spur gear settings: %s", text);
         }
         return;
     }
@@ -400,6 +458,42 @@ static void format_nav_hello(char *out, size_t capacity)
              (double)t.counts_per_m);
 }
 
+/* JSON number, or null for NaN/infinity (no reading). */
+static void format_float_or_null(char *out, size_t capacity, float value, int decimals)
+{
+    if (isfinite(value)) {
+        snprintf(out, capacity, "%.*f", decimals, (double)value);
+    } else {
+        snprintf(out, capacity, "null");
+    }
+}
+
+static void format_aux_hello(char *out, size_t capacity)
+{
+    out[0] = '\0';
+    if (!imu_enabled()) {
+        return;
+    }
+    ride_height_info_t ride;
+    ride_height_get_info(&ride);
+    spur_speed_info_t spur;
+    spur_speed_get_info(&spur);
+    snprintf(out, capacity,
+             ",\"tof\":{\"enabled\":%s,\"present\":%s,\"synthetic\":%s,\"address\":%u,\"model_id\":%u,"
+             "\"timing_budget_ms\":%" PRIu32 ",\"avg_window\":%" PRIu32 ",\"offset_mm\":%.2f,\"offset_saved\":%s,"
+             "\"default_avg_window\":%" PRIu32 ",\"default_offset_mm\":%.2f}"
+             ",\"hall\":{\"enabled\":%s,\"present\":%s,\"synthetic\":%s,\"gpio\":%d,\"pulses_per_rev\":%" PRIu32 ","
+             "\"gear_ratio\":%.4f,\"settings_saved\":%s,\"default_pulses_per_rev\":%" PRIu32 ","
+             "\"default_gear_ratio\":%.4f,\"timeout_ms\":%" PRIu32 ",\"min_interval_us\":%" PRIu32 "}",
+             ride.enabled ? "true" : "false", ride.present ? "true" : "false", ride.synthetic ? "true" : "false",
+             (unsigned int)ride.address, (unsigned int)ride.model_id, ride.timing_budget_ms, ride.avg_window,
+             (double)ride.offset_mm, ride.offset_saved ? "true" : "false", ride.default_avg_window,
+             (double)ride.default_offset_mm, spur.enabled ? "true" : "false", spur.present ? "true" : "false",
+             spur.synthetic ? "true" : "false", spur.gpio, spur.pulses_per_rev, (double)spur.gear_ratio,
+             spur.settings_saved ? "true" : "false", spur.default_pulses_per_rev, (double)spur.default_gear_ratio,
+             spur.timeout_ms, spur.min_interval_us);
+}
+
 static esp_err_t send_hello(const ws_target_t *target)
 {
     motion_logger_stats_t stats;
@@ -408,15 +502,17 @@ static esp_err_t send_hello(const ws_target_t *target)
     format_imu_hello(imu, sizeof(imu));
     char nav[700];
     format_nav_hello(nav, sizeof(nav));
-    char json[1800];
+    char aux[IMU_BUILD ? 640 : 1];
+    format_aux_hello(aux, sizeof(aux));
+    char json[IMU_BUILD ? 2400 : 1800];
     const int length = snprintf(
         json, sizeof(json),
         "{\"type\":\"hello\",\"protocol\":%d,\"firmware\":\"%s\","
         "\"boot_id\":\"%08" PRIx32 "\",\"period_us\":%" PRIu32 ",\"packet_samples\":%" PRIu32 ","
-        "\"ring_samples\":%" PRIu32 ",\"synthetic\":%s,\"next_seq\":%" PRIu32 ",\"ssid\":\"%s\"%s%s}",
+        "\"ring_samples\":%" PRIu32 ",\"synthetic\":%s,\"next_seq\":%" PRIu32 ",\"ssid\":\"%s\"%s%s%s}",
         protocol_version(), firmware_name(), s_boot_id, s_config.sample_period_ms * 1000U,
         s_config.samples_per_packet, stats.ring_samples, s_config.synthetic ? "true" : "false",
-        stats.next_sequence, s_ssid_json, imu, nav);
+        stats.next_sequence, s_ssid_json, imu, nav, aux);
     if (length < 0 || length >= (int)sizeof(json)) {
         return ESP_ERR_INVALID_SIZE;
     }
@@ -478,6 +574,36 @@ static void format_nav_status(char *out, size_t capacity, const session_counters
              (double)nav.counts_per_m, nav.scale_saved ? "true" : "false", nav.traj_skipped);
 }
 
+static void format_aux_status(char *out, size_t capacity)
+{
+    out[0] = '\0';
+    if (!imu_enabled()) {
+        return;
+    }
+    ride_height_info_t ride_info;
+    ride_height_get_info(&ride_info);
+    ride_height_stats_t ride;
+    ride_height_get_stats(&ride);
+    spur_speed_info_t spur_info;
+    spur_speed_get_info(&spur_info);
+    spur_speed_stats_t spur;
+    spur_speed_get_stats(&spur);
+    char height[16];
+    format_float_or_null(height, sizeof(height), ride.have_latest ? ride.latest.height_mm : NAN, 2);
+    snprintf(out, capacity,
+             ",\"tof_measurements\":%" PRIu32 ",\"tof_invalid\":%" PRIu32 ",\"tof_read_errors\":%" PRIu32 ","
+             "\"tof_window_measurements\":%" PRIu32 ",\"tof_window_us\":%" PRIu32 ",\"tof_max_read_us\":%" PRIu32 ","
+             "\"tof_height_mm\":%s,\"tof_avg_window\":%" PRIu32 ",\"tof_offset_mm\":%.2f,\"tof_offset_saved\":%s,"
+             "\"hall_pulses\":%" PRIu32 ",\"hall_glitches\":%" PRIu32 ",\"hall_overflows\":%" PRIu32 ","
+             "\"hall_spur_rpm\":%.1f,\"hall_pulses_per_rev\":%" PRIu32 ",\"hall_gear_ratio\":%.4f,"
+             "\"hall_settings_saved\":%s",
+             ride.measurements, ride.invalid, ride.read_errors, ride.window_measurements, ride.window_us,
+             ride.window_max_read_us, height, ride_info.avg_window, (double)ride_info.offset_mm,
+             ride_info.offset_saved ? "true" : "false", spur.pulses, spur.glitches, spur.overflows,
+             (double)(spur.have_latest ? spur.latest.spur_rpm : 0.0f), spur_info.pulses_per_rev,
+             (double)spur_info.gear_ratio, spur_info.settings_saved ? "true" : "false");
+}
+
 static esp_err_t send_status(const ws_target_t *target, const session_counters_t *session)
 {
     motion_logger_stats_t stats;
@@ -489,8 +615,10 @@ static esp_err_t send_status(const ws_target_t *target, const session_counters_t
     format_imu_status(imu, sizeof(imu), session);
     char nav[512];
     format_nav_status(nav, sizeof(nav), session);
+    char aux[IMU_BUILD ? 600 : 1];
+    format_aux_status(aux, sizeof(aux));
 
-    char json[1800];
+    char json[IMU_BUILD ? 2400 : 1800];
     const int length = snprintf(
         json, sizeof(json),
         "{\"type\":\"status\",\"boot_id\":\"%08" PRIx32 "\",\"uptime_ms\":%" PRIu64 ","
@@ -499,14 +627,14 @@ static esp_err_t send_status(const ws_target_t *target, const session_counters_t
         "\"max_read_us\":%" PRIu32 ",\"late_reads\":%" PRIu32 ",\"read_errors\":%" PRIu32 ","
         "\"backlog\":%" PRIu32 ",\"ring_lost\":%" PRIu32 ",\"packets\":%" PRIu32 ","
         "\"send_failures\":%" PRIu32 ",\"stations\":%d,\"rssi_dbm\":%d,"
-        "\"free_heap\":%u,\"min_free_heap\":%u%s%s}",
+        "\"free_heap\":%u,\"min_free_heap\":%u%s%s%s}",
         s_boot_id, (uint64_t)esp_timer_get_time() / 1000U, stats.next_sequence,
         stats.window_samples, stats.window_us, stats.window_motion_samples,
         stats.window_min_period_us, stats.window_max_period_us, stats.window_max_read_us,
         stats.late_reads, stats.read_errors, session->backlog, session->ring_lost,
         session->packets, session->send_failures, stations, rssi,
         (unsigned int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-        (unsigned int)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL), imu, nav);
+        (unsigned int)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL), imu, nav, aux);
     if (length < 0 || length >= (int)sizeof(json)) {
         return ESP_ERR_INVALID_SIZE;
     }

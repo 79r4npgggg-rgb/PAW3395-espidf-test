@@ -393,42 +393,61 @@ same sample format, same page. Every BMI270 sample is streamed and recorded
 next to it on the same ESP32 clock. The ESP32 also computes the relative yaw
 angle (see [Yaw angle](#yaw-angle)) and turns the PAW3395 motion into a
 road-frame trajectory of the PAW3395 and of the body centre (see
-[Road-frame trajectory](#road-frame-trajectory)). Phases 1-5 are unchanged,
-and Phase 6 starts no microSD or BLE.
+[Road-frame trajectory](#road-frame-trajectory)). Two optional chassis sensors
+are read in the same 10 ms tick: a VL53L4CD time-of-flight sensor for the ride
+height (see [Ride height](#ride-height-vl53l4cd)) and a DRV5033 hall switch on
+the spur gear for the spur and motor speed (see
+[Spur gear and motor speed](#spur-gear-and-motor-speed-drv5033)). Phases 1-5
+are unchanged, and Phase 6 starts no microSD or BLE.
 
 ### Wiring
 
 The IMU plugs into the Qwiic/STEMMA QT connector of the Adafruit Terminal
-Block BFF with a Qwiic cable.
+Block BFF with a Qwiic cable. The VL53L4CD board is daisy-chained to the IMU
+board on the same I2C bus with a second Qwiic/STEMMA QT cable.
 
-| BMI270 board | BFF / XIAO ESP32-S3 |
+| BMI270 board / VL53L4CD board | BFF / XIAO ESP32-S3 |
 | --- | --- |
 | SDA | D4 = GPIO5 |
 | SCL | D5 = GPIO6 |
 | 3V3 | 3V3 |
 | GND | GND |
-| INT | not connected (the FIFO is polled) |
+| BMI270 INT, VL53L4CD GPIO1 / XSHUT | not connected (both are polled; XSHUT is pulled up on the board) |
+
+| DRV5033 hall switch | XIAO ESP32-S3 |
+| --- | --- |
+| VCC | 3V3 |
+| GND | GND |
+| OUT | D3 = GPIO4, with a 10 kOhm pull-up to 3V3 (open-drain output, low while a magnet is near) |
 
 The BFF has no I2C pull-ups. The SparkFun board's pull-up jumper must stay
 closed, which is the default. The ESP32 internal pull-ups are also enabled.
-The address is 0x68 by default, or 0x69 when the ADR jumper is changed. These
-pins do not overlap the PAW3395 SPI pins, and the firmware refuses to start the
-IMU if they are configured to overlap.
+The BMI270 address is 0x68 by default, or 0x69 when the ADR jumper is changed;
+the VL53L4CD is at 0x29, so they do not collide. These pins do not overlap the
+PAW3395 SPI pins, and the firmware refuses to start the I2C bus or the hall
+input if they are configured to overlap. D6/D7 (GPIO43/44) are the serial
+console and must stay free. The internal pull-up on GPIO4 is enabled too, but
+at about 45 kOhm it is weak for a long cable.
 
 ### Build and use
 
 1. `idf.py menuconfig` -> `PAW3395 test firmware` -> `Test phase` ->
    `6 - IMU monitor (PAW3395 + BMI270, Wi-Fi SoftAP + WebSocket)`.
    The Wi-Fi settings are shared with Phase 5. The IMU settings are in
-   `BMI270 IMU (phase 6)`.
+   `BMI270 IMU (phase 6)`, and the chassis sensors in
+   `Ride height: VL53L4CD (phase 6)` and
+   `Spur gear speed: DRV5033 hall switch (phase 6)`.
 2. `idf.py build flash monitor`. While the IMU runs, the UART log shows three
    lines per second:
    `imu: 100.0 Hz | acc[g] X=+0.002 Y=-0.004 Z=-1.001 | gyro[dps] X=+0.06 Y=-0.12 Z=+0.18 | max 2 frames/tick, read max 640 us | errors 0, lost 0, saturated 0`
    `nav: yaw   +0.00 deg (total +0.0) rate   +0.01 dps | roll  +0.3 pitch  -0.2 | bias z +0.180 dps, stationary, correcting | stops 1, gap ticks 0, resets 0`
    `nav: trajectory: centre X +0.0 Y +0.0 mm | PAW3395 X -180.0 Y +0.0 mm | distance 0.000 m | 62992.0 counts/m (menuconfig default, not calibrated) | skipped reads 0`
+   With the chassis sensors there are two more lines:
+   `ride: ride height 25.3 mm (distance 39 mm, status 0, offset -13.5 mm, average of 5) | 100.0 Hz, max read 520 us | invalid 0, read errors 0`
+   `spur: spur 563 rpm, motor 1802 rpm (ratio 3.200, 1 pulse(s)/rev) | pulses 496, ignored 0, overflows 0`
    Start-up also logs `free internal RAM after start-up: ... bytes`.
-3. Open the page the same way as in Phase 5. The IMU, yaw and trajectory
-   charts, metrics and diagnostics appear automatically.
+3. Open the page the same way as in Phase 5. The IMU, yaw, trajectory, ride
+   height and rpm charts, metrics and diagnostics appear automatically.
 4. Keep the car still for about one second after power-on so that the gyro
    offset is measured (`UNCALIBRATED` in the log and `ヨー: 未校正` on the
    page until then).
@@ -484,8 +503,10 @@ If an axis is wrong, change the three strings rather than the code.
 
 - The BMI270 FIFO (header mode, accelerometer + gyroscope + sensortime) is read
   by the PAW3395 sampler right after each 10 ms PAW3395 read, on the same task.
-  No extra task, I2C bus sharing or locking is involved. One read takes about
-  0.5 ms at 400 kHz and is limited to 16 frames per tick.
+  The VL53L4CD on the same I2C bus is read by the same task right after it, so
+  no extra task or locking is involved. One FIFO read takes about 0.5 ms at
+  400 kHz and is limited to 16 frames per tick; the VL53L4CD adds about 0.1 ms
+  per tick, or about 0.6 ms in a tick with a new measurement.
 - Each IMU frame gets a timestamp on the PAW3395 clock (`esp_timer` us). The
   timestamp comes from the BMI270 sensortime counter, 39.0625 us per LSB, mapped
   to ESP32 time with a slowly adapting offset and rate. The I2C read time
@@ -557,7 +578,7 @@ frames are sent unchanged next to it.
 | Bias update time constant for later stops (ms) | 2000 | 0 = replace with the latest stop's mean |
 | Roll/pitch complementary filter time constant (ms) | 1000 | |
 | Roll/pitch: use the accelerometer only if \| \|a\| - 1 g \| below (milli-g) | 100 | |
-| Yaw/trajectory records kept on the ESP32 | 1024 | 68 bytes each; about 10 s of resume history |
+| Yaw/trajectory records kept on the ESP32 | 1024 | 92 bytes each (with ride height and rpm); about 10 s of resume history. Made smaller automatically (logged) if less than 100 KB of internal RAM would be left |
 
 Checks on the car:
 
@@ -642,6 +663,107 @@ Checks on the car, after the yaw checks above:
 | Drive a closed loop back to the start | centre returns near the origin; the error grows with the distance |
 | Square or circle course | shape and size match the floor marks |
 
+### Ride height (VL53L4CD)
+
+A VL53L4CD time-of-flight sensor looking down at the road measures the ride
+height (`main/vl53l4cd.c`, `main/ride_height.c`). It is meant for correcting
+the PAW3395 speed for the sensor height later; that correction is not
+implemented yet. The firmware measures, shows and records it.
+
+- **Measurement.** The sensor ranges continuously, one measurement per timing
+  budget (default 10 ms = 100 Hz). The sampler checks it once per 10 ms tick
+  and reads a finished measurement. Each measurement is reported in exactly one
+  record, flagged `tof_new`. The two clocks drift, so now and then a tick has
+  no new measurement, and the next one gets the newer of two (one is skipped).
+  With a longer budget (for example 20 ms = 50 Hz) none is skipped, and the noise
+  per measurement is lower.
+- **Ride height** = moving average of the newest N valid measurements + offset.
+  Only range status 0 counts as valid. Measurements with another status are
+  recorded raw but left out of the average. N is 5 by default; 1 means no
+  averaging. If no valid measurement came for 200 ms (or 20 timing budgets),
+  the ride height is empty (NaN) and the average starts again.
+- **Zero adjustment.** In the `車高・回転数の設定（ESP32 に保存）` panel:
+  1. Stand the car on a flat surface and measure its real ride height.
+  2. Enter it in `実際の車高` and press `ゼロ合わせ`.
+  3. The page takes the mean of the valid distances of the last second (or of
+     the last 10 timing budgets, if longer), needs enough of them (10 at
+     100 Hz), and saves `offset = real ride height - that mean` with
+     `{"cmd":"set_ride","offset_mm":...}`. It refuses if the measurements
+     are not current.
+  The offset and the averaging window can also be typed in and saved
+  directly; `{"cmd":"set_ride","avg":N}` changes the window. The ESP32 keeps
+  them in NVS across reboots.
+- **Raw data.** The CSV keeps every measurement's distance, range status,
+  signal rate and sigma (noise estimate), next to the ride height.
+- **Missing sensor.** If the VL53L4CD does not answer at start-up, the page
+  shows `車高: 未検出` and everything else keeps running. The sensor is not
+  re-initialized while running; after a wiring problem, restart the ESP32.
+
+| menuconfig option (`Ride height: VL53L4CD (phase 6)`) | Default | Meaning |
+| --- | --- | --- |
+| Read a VL53L4CD time-of-flight sensor | yes | |
+| VL53L4CD I2C address | 0x29 | |
+| Timing budget (ms) | 10 | 10-200; one measurement per budget |
+| Moving average: measurements | 5 | Used until set on the page (1-64) |
+| Offset added to the distance (mm) | 0 | Used until set on the page |
+
+The range status codes are ST's: 0 valid; 1, 2 and 6 are warnings (sigma
+above threshold, signal below threshold, no wrap-around check); 3, 4, 5 and
+7-13 are errors; 255 means no target.
+
+Checks on the car:
+
+| Test | Expected |
+| --- | --- |
+| Car still on a flat floor | `車高: 稼働中`, status 0, the single values scatter by about 1 mm, the average much less |
+| Zero adjustment with a measured height | the ride height reads that height |
+| Press the body down by a known amount (gauge block) | the ride height drops by that amount |
+| Lift the car | status changes or the distance jumps; the ride height follows after N measurements |
+
+### Spur gear and motor speed (DRV5033)
+
+A DRV5033 hall switch next to the spur gear gives one pulse each time a magnet
+on the gear passes it (`main/spur_speed.c`, `main/rpm_meter.c`). The DRV5033
+reacts to either pole, so each magnet gives one pulse.
+
+- **Pulses.** A GPIO interrupt timestamps every falling edge with the
+  `esp_timer` microsecond clock. An edge closer than 100 us to the previous one
+  is treated as noise and ignored (counted in the diagnostics).
+- **Spur gear speed.** Once per 10 ms tick:
+  `spur rpm = 60e6 / (mean pulse interval [us] x pulses per revolution)`.
+  The mean is over the pulse intervals that ended in that tick, so at high
+  speed it averages all pulses of the tick and at low speed it holds the last
+  interval. Without a new pulse, the reading falls as the time since the last
+  pulse grows, because the gear cannot be turning faster than one pulse per
+  that time. After 1 s without a pulse it is 0 and flagged stopped, so the
+  slowest speed shown is 60 rpm with one magnet. The first pulse after a stop
+  gives no speed yet; the second one does.
+- **Motor speed** = spur rpm x primary reduction ratio (spur teeth / pinion
+  teeth). Enter the number of magnets and the ratio in the
+  `車高・回転数の設定（ESP32 に保存）` panel. `比を計算` fills in the ratio from the
+  tooth counts. `保存` sends `{"cmd":"set_gear","ppr":...,"ratio":...}`; the
+  ESP32 keeps both in NVS. Until then the page shows the ratio as `未設定`.
+- **Raw data.** The CSV has the pulse count since boot in every row, so the
+  speed can be recomputed over any interval.
+
+| menuconfig option (`Spur gear speed: DRV5033 hall switch (phase 6)`) | Default | Meaning |
+| --- | --- | --- |
+| Count spur gear pulses from a DRV5033 | yes | |
+| DRV5033 output GPIO | 4 | D3 |
+| Enable the internal pull-up on that GPIO | yes | An external 10 kOhm is still recommended |
+| Magnets on the spur gear | 1 | Used until set on the page (1-64) |
+| Primary reduction ratio | 1.0 | Used until set on the page (0.1-100) |
+| Stopped after no pulse for (ms) | 1000 | |
+| Ignore an edge this soon after the previous one (us) | 100 | Noise filter |
+
+Checks on the car:
+
+| Test | Expected |
+| --- | --- |
+| Turn the spur gear one revolution by hand | `hall_pulses` grows by the number of magnets |
+| Run the motor at a steady speed | spur rpm steady; motor rpm = spur rpm x ratio; compare with a tachometer |
+| Stop the motor | rpm falls and reads 0 after 1 s; `回転: 停止` |
+
 ### Testing the yaw estimate and the trajectory on a PC
 
 `test/host/test_yaw_estimator.c` checks `main/yaw_estimator.c` with a simulated
@@ -656,44 +778,66 @@ steps and quantised to counts. The cases are straight and reverse runs, a
 pivot on the spot (with and without the centre correction), a 90 deg turn then
 straight, a 1 m-radius circle, a slalom, lateral slip, missing yaw and read
 errors, a rotated axis mapping, a scale change and a reset. Any C11 compiler
-works:
+works.
+
+`test/host/test_chassis.c` checks `main/rpm_meter.c` and `main/ride_filter.c`.
+For the rpm, a simulated gear delivers pulse times per 10 ms tick: steady
+speeds, several pulses per tick, more pulses than the edge buffer holds, start
+from standstill, the falling reading after the last pulse, the stop timeout,
+and a change of the magnet count. For the ride height it covers the window,
+the dropout restart and wrapping time.
 
 ~~~sh
 gcc -std=c11 -O2 -Wall -Wextra -I main test/host/test_yaw_estimator.c main/yaw_estimator.c -lm && ./a.out
 gcc -std=c11 -O2 -Wall -Wextra -I main test/host/test_trajectory.c main/trajectory.c -lm && ./a.out
+gcc -std=c11 -O2 -Wall -Wextra -I main test/host/test_chassis.c main/rpm_meter.c main/ride_filter.c -lm && ./a.out
 ~~~
 
 ### Page additions
 
 - Header chip `IMU`: running, test data, range saturated, no data, or not
   detected. Chip `ヨー`: uncalibrated, stopped (bias being corrected),
-  measuring, or no IMU.
+  measuring, or no IMU. Chips `車高` and `回転`: running, invalid
+  measurement, stopped, no data, or not detected.
 - Dashboard: IMU rate (including lost frames) with losses split into transport
   and sensor, the latest acceleration and angular rate in the vehicle frame,
-  the yaw (wrapped, plus unwrapped and rate), the gyro-bias state, and the
-  body-centre position with the distance.
-- Charts: acceleration X/Y/Z [g], angular rate X/Y/Z [deg/s], yaw [deg] and
-  roll/pitch [deg], all on the same time axis as the PAW3395 charts.
+  the yaw (wrapped, plus unwrapped and rate), the gyro-bias state, the
+  body-centre position with the distance, the ride height with the raw
+  distance and status, and the spur gear and motor speed.
+- Charts: acceleration X/Y/Z [g], angular rate X/Y/Z [deg/s], yaw [deg],
+  roll/pitch [deg], ride height [mm] (average and single measurements) and
+  spur/motor speed [rpm], all on the same time axis as the PAW3395 charts.
+- Fixed number formats: every number on the dashboard, in the chart readouts
+  and on the axes has a fixed number of decimals per quantity, padded with its
+  sign to a fixed width in a monospaced font. Values therefore do not change
+  length, and the text around them does not move or wrap as they change. The
+  axis grid is never finer than the last decimal shown. In the physical-value
+  mode the decimals follow the slope (one count plus one digit).
 - XY trajectory panel: a selector switches between `路面座標（ESP32）` and
   `センサ座標`. The road view (default) shows the body centre in orange and
   the PAW3395 in blue, joined by a grey line for the car. The arrow is the
   current heading. Screen up is road +X and right is road +Y.
 - `距離校正（ESP32 に保存）` panel: the scale in use, the counts since
   `測定開始`, and saving a new scale.
+- `車高・回転数の設定（ESP32 に保存）` panel: ride height zero adjustment, offset
+  and moving-average window; magnets and primary reduction ratio.
 - `YAW・XY 0` button: sets the yaw to 0 and the trajectory to its origin on the
   ESP32. START does the same.
 - Diagnostics: IMU rate and maximum frames per tick, longest I2C read, read
   errors, lost and saturated frames, estimated time stamps, resyncs, partial
   frames, parse errors, the measured BMI270 clock against nominal in ppm, IMU
   backlog and ring losses, gyro bias X/Y/Z, stops detected and time since the
-  last stop, IMU gap ticks and resets, yaw-record backlog and ring losses, and
-  reads not added to the trajectory.
+  last stop, IMU gap ticks and resets, yaw-record backlog and ring losses,
+  reads not added to the trajectory, the VL53L4CD rate, longest read,
+  measurements, invalid measurements and read errors, and the hall pulses,
+  edges ignored as noise and ticks with more than 16 pulses.
 
-### CSV (format version 4)
+### CSV (format version 5)
 
 Phase 6 recordings add metadata lines and, after the 11 PAW3395 columns, 20 IMU
-columns and 17 yaw/trajectory columns. Phase 5 recordings are unchanged (format
-version 1). Version 2 had no yaw columns, and version 3 had no trajectory
+columns, 17 yaw/trajectory columns and 10 ride height/rpm columns. Phase 5
+recordings are unchanged (format version 1). Version 2 had no yaw columns,
+version 3 had no trajectory columns, and version 4 had no ride height/rpm
 columns.
 
 - New metadata: IMU chip, address, ODR, ranges, LSB scales, body axes, frame
@@ -702,7 +846,10 @@ columns.
   records lost in transport, and the records without a PAW3395 row. For the
   trajectory: the PAW3395 scale at START and at export, whether it was
   calibrated, the menuconfig default, the axis mapping, the mounting offset
-  and whether the centre correction is on.
+  and whether the centre correction is on. For the chassis sensors: VL53L4CD
+  address and timing budget, the averaging window and offset at START and at
+  export, whether the offset was saved, the hall GPIO, the magnets and gear
+  ratio at START and at export, the stop timeout and the noise filter.
 - Rows: there is one row per PAW3395 sample, and it carries the last IMU frame
   read in the same tick, together with the yaw record of that sample.
 - Extra frames get their own rows with empty PAW3395 and yaw columns. This
@@ -738,35 +885,53 @@ columns.
 | paw_x_mm, paw_y_mm | PAW3395 position, road frame [mm] |
 | center_x_mm, center_y_mm | body-centre position, road frame [mm] |
 | distance_mm | PAW3395 path length since the last reset [mm] |
+| tof_distance_mm | newest VL53L4CD distance, raw [mm] (empty without the sensor) |
+| tof_status | its range status (0 valid, see [Ride height](#ride-height-vl53l4cd)) |
+| tof_new | 1 in the row whose tick read that measurement (each measurement once), 0 = repeated |
+| tof_signal_kcps, tof_sigma_mm | its signal rate [kcps] and noise estimate [mm] |
+| ride_height_mm | moving average of the valid distances + offset [mm]; empty = no recent valid measurement |
+| hall_pulses | DRV5033 pulses since ESP32 boot |
+| spur_rpm | spur gear speed [rpm] |
+| motor_rpm | spur_rpm x gear ratio [rpm] |
+| aux_flags | bit 0 new VL53L4CD measurement, bit 1 newest measurement valid, bit 2 VL53L4CD I2C error, bit 3 no VL53L4CD, bit 4 hall pulse in this tick, bit 5 gear stopped (timeout), bit 6 no hall input |
 
 ### WebSocket protocol v3
 
 The same as v1 with these differences:
 
-- `hello` has `"protocol":3` and two extra objects. The `imu` object holds
+- `hello` has `"protocol":3` and four extra objects. The `imu` object holds
   present, synthetic, chip id, address, ODR, ranges, LSB scales, `body_axes`,
   `right_handed`, ring size and next sequence. The `nav` object holds the
   record size, ring size, next sequence, the yaw settings, the PAW3395 axes,
-  the mounting offset and centre correction, and the scale.
-- `status` adds `imu_*` and `nav_*` fields; `nav_counts_per_m` and
-  `nav_scale_saved` follow a calibration.
+  the mounting offset and centre correction, and the scale. The `tof` object
+  holds enabled, present, address, timing budget, averaging window and offset;
+  the `hall` object holds enabled, present, GPIO, magnets, gear ratio, timeout
+  and noise filter, each with the menuconfig defaults.
+- `status` adds `imu_*`, `nav_*`, `tof_*` and `hall_*` fields;
+  `nav_counts_per_m` and `nav_scale_saved`, `tof_offset_mm`/`tof_avg_window`,
+  and `hall_pulses_per_rev`/`hall_gear_ratio` follow changes of the settings.
 - The browser resumes with
   `{"cmd":"stream","from":<seq>,"imu_from":<imu seq>,"nav_from":<yaw seq>}`.
 - `{"cmd":"reset_nav"}` resets the yaw and the trajectory.
   `{"cmd":"set_scale","counts_per_m":<value>}` sets and saves the PAW3395 scale
   (accepted range 100 to 10000000).
+  `{"cmd":"set_ride","offset_mm":<mm>,"avg":<n>}` (either field) sets and
+  saves the ride height offset (-1000 to 1000) and averaging window (1-64).
+  `{"cmd":"set_gear","ppr":<n>,"ratio":<ratio>}` (either field) sets and saves
+  the magnets on the spur gear (1-64) and the primary ratio (0.1-100).
 
 The header is 20 bytes:
 
 - Bytes 6 and 7 are the IMU frame size (32) and count (0-64).
-- Bytes 16 and 17 are the yaw/trajectory record size (68) and count (0-64).
+- Bytes 16 and 17 are the yaw/trajectory record size (92) and count (0-64).
 - Bytes 18-19 are reserved.
 - The PAW3395 sample count may now be 0.
 
 The IMU frames follow the PAW3395 samples, and the yaw/trajectory records
 follow the IMU frames. Readers must step by the sizes in the header. Earlier
-builds sent 40-byte records without the trajectory (offsets 0-39 below), and
-version 2 had no records and a 16-byte header. The page still reads both.
+builds sent 40-byte records without the trajectory (offsets 0-39 below) and
+68-byte records without the ride height and rpm (offsets 0-67), and version 2
+had no records and a 16-byte header. The page still reads all of them.
 
 | Offset | Type | IMU frame field (32 bytes each) |
 | --- | --- | --- |
@@ -780,7 +945,7 @@ version 2 had no records and a 16-byte header. The page still reads both.
 | 29 | uint8 | reserved |
 | 30 | uint16 | frames lost just before this one |
 
-| Offset | Type | Yaw/trajectory record field (68 bytes each) |
+| Offset | Type | Yaw/trajectory record field (92 bytes each) |
 | --- | --- | --- |
 | 0 | uint32 | PAW3395 sample sequence (one record per sample) |
 | 4 | uint32 | timestamp in us (that sample's) |
@@ -798,15 +963,27 @@ version 2 had no records and a 16-byte header. The page still reads both.
 | 48, 52 | float32 | PAW3395 position, road X, Y [mm] |
 | 56, 60 | float32 | body-centre position, road X, Y [mm] |
 | 64 | float32 | PAW3395 path length since the last reset [mm] |
+| 68 | uint16 | VL53L4CD distance of the newest measurement [mm], raw |
+| 70 | uint8 | its range status (255 = none) |
+| 71 | uint8 | `aux_flags` above |
+| 72 | uint16 | its signal rate [kcps] |
+| 74 | uint16 | its sigma [1/4 mm] |
+| 76 | float32 | ride height [mm] (NaN = no recent valid measurement) |
+| 80 | uint32 | DRV5033 pulses since boot |
+| 84 | float32 | spur gear speed [rpm] |
+| 88 | float32 | motor speed [rpm] |
 
 To test without hardware, run `python tools/mock_device.py --port 8080 --imu`.
 The simulated car drives for 3 s with left and right turns, then stands still
 for 3 s, so calibration, stops, the trajectory and `YAW・XY 0` can be seen. The
 mock starts with 20000 counts/m, not calibrated; a calibration from the page
-changes it until the mock is restarted.
+changes it until the mock is restarted. It also simulates a VL53L4CD at about
+40 mm (100 Hz, with a short dropout every 4 s) and one magnet on a spur gear
+that turns at up to 600 rpm while driving.
 - `--imu-lose-every N` drops 3 "sensor" frames every N frames.
 - `--imu-ppm P` changes the simulated clock error. The default of 3000 ppm makes
   some ticks carry 0 or 2 frames.
+- `--no-tof` / `--no-hall` report the VL53L4CD / the hall input as absent.
 - `--gzip` sends the page gzip-compressed, as the firmware does.
 
 ### Driver notes
@@ -825,6 +1002,17 @@ changes it until the mock is restarted.
   `main/trajectory.c` the road-frame trajectory, both as plain C without
   ESP-IDF dependencies. `main/nav_logger.c` runs them in the sampling task,
   keeps the records for the web server and stores the PAW3395 scale in NVS.
+- `main/vl53l4cd.c` is a small VL53L4CD driver on the same `i2c_master` bus.
+  Its register sequence, default configuration table (registers 0x2D-0x87)
+  and timing-budget encoding follow ST's VL53L4CD ultra-lite driver V1.0.0
+  (BSD-3-Clause; the notice is in the file). `main/ride_height.c` reads it per
+  tick and keeps the offset and window in NVS; `main/ride_filter.c` is the
+  moving average (plain C).
+- `main/spur_speed.c` owns the hall GPIO interrupt, a 16-entry ring of pulse
+  times and the NVS settings; `main/rpm_meter.c` turns pulse times into rpm
+  (plain C).
+- The I2C bus is created once in `main.c` and shared by the BMI270 and the
+  VL53L4CD drivers.
 
 ## Design notes
 

@@ -10,13 +10,16 @@ h2 { font-size: .95rem; margin: 0 0 .4rem; }
 .chip.rec { background: #b3261e; }
 .hidden { display: none !important; }
 
-.dashboard { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: .5rem; padding: .6rem 1rem 0; }
-.metric { background: #1b2027; border: 1px solid #2c333d; border-radius: 6px; padding: .35rem .6rem; display: flex; flex-direction: column; }
+.dashboard { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: .5rem; padding: .6rem 1rem 0; }
+.metric { background: #1b2027; border: 1px solid #2c333d; border-radius: 6px; padding: .35rem .6rem; display: flex; flex-direction: column; min-width: 0; }
 .metric span { color: #9aa4b1; font-size: .8rem; }
-.metric b { font-size: 1.35rem; font-variant-numeric: tabular-nums; }
-.metric small { color: #7d8794; font-size: .75rem; }
+/* Numbers have a fixed number of decimals and are padded to a fixed width (app.js fmtNum);
+ * a monospaced font and preserved spaces keep them from shifting or wrapping as they change. */
+.metric b { font: 700 1.3rem "Consolas", "Cascadia Mono", "Yu Gothic UI", monospace; white-space: pre; overflow: hidden; }
+.metric small { color: #7d8794; font-size: .75rem; white-space: pre-wrap; }
 .metric.alert b { color: #ff7b72; }
-.metric.vec b { font-size: 1rem; padding: .2rem 0; }
+.metric.vec { grid-column: span 2; }
+.metric.vec b { font-size: 1.05rem; padding: .2rem 0; }
 
 .controls { display: flex; flex-wrap: wrap; gap: .8rem; padding: .6rem 1rem; align-items: center; }
 .controls .group { display: flex; gap: .4rem; align-items: center; padding-right: .8rem; border-right: 1px solid #2c333d; }
@@ -43,6 +46,7 @@ canvas.square { width: 100%; max-width: 560px; margin: 0 auto; aspect-ratio: 1 /
 .note { color: #8b949e; font-size: .78rem; margin: .4rem 0 0; }
 
 table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+table.stats td, table.kv td { font-family: "Consolas", "Cascadia Mono", "Yu Gothic UI", monospace; }
 table.stats th, table.stats td { padding: .15rem .4rem; text-align: right; border-bottom: 1px solid #262c35; }
 table.stats thead th { color: #9aa4b1; font-weight: normal; }
 table.stats tbody th { text-align: left; color: #9aa4b1; font-weight: normal; }
@@ -55,6 +59,7 @@ table.kv td { padding: .1rem 0; }
 .scaling > span:nth-child(-n+3) { color: #9aa4b1; font-size: .8rem; }
 .calib { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; margin-top: .4rem; }
 .calib input { width: 7rem; }
+.calib input.short { width: 3.5rem; }
 .warn-text { color: #e3b341; }
 
 pre#log { margin: 0; max-height: 180px; overflow: auto; white-space: pre-wrap; font: 12px Consolas, monospace; color: #c9d1d9; }

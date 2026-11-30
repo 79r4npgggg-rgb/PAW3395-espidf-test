@@ -116,18 +116,24 @@ static esp_err_t init_device(bmi270_t *imu, const bmi270_config_t *config)
 {
     imu->config = *config;
 
-    const i2c_master_bus_config_t bus_config = {
-        .i2c_port = -1,
-        .sda_io_num = config->sda_gpio,
-        .scl_io_num = config->scl_gpio,
-        .clk_source = I2C_CLK_SRC_DEFAULT,
-        .glitch_ignore_cnt = 7,
-        /* The SparkFun board has its own pull-ups; the internal ones only add margin. */
-        .flags.enable_internal_pullup = true,
-    };
-    esp_err_t err = i2c_new_master_bus(&bus_config, &imu->bus);
-    if (err != ESP_OK) {
-        return err;
+    esp_err_t err = ESP_OK;
+    if (config->bus != NULL) {
+        imu->bus = config->bus;
+    } else {
+        const i2c_master_bus_config_t bus_config = {
+            .i2c_port = -1,
+            .sda_io_num = config->sda_gpio,
+            .scl_io_num = config->scl_gpio,
+            .clk_source = I2C_CLK_SRC_DEFAULT,
+            .glitch_ignore_cnt = 7,
+            /* The SparkFun board has its own pull-ups; the internal ones only add margin. */
+            .flags.enable_internal_pullup = true,
+        };
+        err = i2c_new_master_bus(&bus_config, &imu->bus);
+        if (err != ESP_OK) {
+            return err;
+        }
+        imu->owns_bus = true;
     }
 
     err = i2c_master_probe(imu->bus, config->address, I2C_TIMEOUT_MS);
@@ -236,15 +242,17 @@ esp_err_t bmi270_init(bmi270_t *imu, const bmi270_config_t *config)
     memset(imu, 0, sizeof(*imu));
     const esp_err_t err = init_device(imu, config);
     if (err != ESP_OK) {
-        /* Release the bus so that a missing IMU leaves the pins and the I2C port free. */
+        /* Release what was set up so that a missing IMU leaves the pins and the I2C port free
+         * (a shared bus stays for the other devices). */
         if (imu->dev != NULL) {
             i2c_master_bus_rm_device(imu->dev);
             imu->dev = NULL;
         }
-        if (imu->bus != NULL) {
+        if (imu->bus != NULL && imu->owns_bus) {
             i2c_del_master_bus(imu->bus);
-            imu->bus = NULL;
         }
+        imu->bus = NULL;
+        imu->owns_bus = false;
     }
     return err;
 }

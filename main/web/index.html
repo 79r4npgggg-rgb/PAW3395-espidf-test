@@ -14,6 +14,8 @@
   <div class="chip" id="chipSensor" title="直近のサンプルの状態">センサ: -</div>
   <div class="chip imu-only hidden" id="chipImu" title="BMI270 の状態">IMU: -</div>
   <div class="chip nav-only hidden" id="chipYaw" title="ESP32 で計算したヨー角の状態">ヨー: -</div>
+  <div class="chip tof-only hidden" id="chipTof" title="VL53L4CD（車高）の状態">車高: -</div>
+  <div class="chip hall-only hidden" id="chipHall" title="DRV5033（スパーギア回転）の状態">回転: -</div>
   <div class="chip hidden bad" id="chipSynthetic" title="ESP32 が生成したテストデータです（センサ値ではありません）">TEST DATA</div>
   <div class="chip hidden rec" id="chipRec">● REC</div>
 </header>
@@ -32,6 +34,9 @@
   <div class="metric nav-only hidden"><span>ヨー角</span><b id="mYaw">-</b><small id="mYawNote">右旋回が正、リセットで 0°</small></div>
   <div class="metric nav-only hidden"><span>ジャイロ補正</span><b id="mCal">-</b><small id="mCalNote">ジャイロのゼロ点</small></div>
   <div class="metric vec traj-only hidden"><span>位置 X / Y（路面座標）</span><b id="mPos">-</b><small id="mPosNote">mm（車体中心）</small></div>
+  <div class="metric tof-only hidden"><span>車高</span><b id="mRide">-</b><small id="mRideNote">mm（移動平均 ＋ オフセット）</small></div>
+  <div class="metric hall-only hidden"><span>スパー回転数</span><b id="mSpur">-</b><small id="mSpurNote">rpm</small></div>
+  <div class="metric hall-only hidden"><span>モーター回転数</span><b id="mMotor">-</b><small id="mMotorNote">rpm</small></div>
   <div class="metric"><span>記録時間</span><b id="mRecTime">-</b><small id="mRecInfo">未記録</small></div>
 </section>
 
@@ -74,6 +79,8 @@
     <section class="panel chart imu-only hidden"><canvas id="cvGyr"></canvas></section>
     <section class="panel chart nav-only hidden"><canvas id="cvYaw"></canvas></section>
     <section class="panel chart nav-only hidden"><canvas id="cvTilt"></canvas></section>
+    <section class="panel chart tof-only hidden"><canvas id="cvRide"></canvas></section>
+    <section class="panel chart hall-only hidden"><canvas id="cvRpm"></canvas></section>
   </div>
   <div class="side">
     <section class="panel">
@@ -144,6 +151,42 @@
       <p class="note">「測定開始」を押し、定規に沿って車をまっすぐ既知の距離（例 1000 mm）だけ押してから距離を入力し「計算して保存」。ESP32 の不揮発メモリに保存され、再起動後も使われます。次の読み取りから有効で、それまでの軌跡はそのまま残ります。</p>
     </section>
 
+    <section class="panel aux-only hidden">
+      <h2>車高・回転数の設定（ESP32 に保存）</h2>
+      <div class="tof-only hidden">
+        <table class="kv">
+          <tr><th>車高の計算</th><td id="cRide">-</td></tr>
+          <tr><th>直近の測距値の平均（有効値のみ）</th><td id="cRideMean">-</td></tr>
+        </table>
+        <div class="calib">
+          <label>実際の車高 <input id="inRideActual" type="text" inputmode="decimal" placeholder="25.0"> mm</label>
+          <button class="small" id="btnRideZero" title="実際の車高 − 直近（1 秒以上）の測距値の平均 をオフセットとして保存します">ゼロ合わせ</button>
+        </div>
+        <div class="calib">
+          <label>オフセット <input id="inRideOffset" type="text" inputmode="decimal"> mm</label>
+          <label>移動平均 <input id="inRideAvg" class="short" type="text" inputmode="numeric"> 点</label>
+          <button class="small" id="btnRideSet">保存</button>
+        </div>
+        <p class="note">車高 = VL53L4CD 測距値の移動平均（有効な測定のみ、1 = 平均なし）＋ オフセット。ゼロ合わせ: 車を平らな面に静止させ、実測した車高を入力して押します。CSV には生の測距値も残ります。</p>
+      </div>
+      <div class="hall-only hidden">
+        <table class="kv">
+          <tr><th>回転数の計算</th><td id="cGear">-</td></tr>
+        </table>
+        <div class="calib">
+          <label>磁石の数 <input id="inGearPpr" class="short" type="text" inputmode="numeric"> 個</label>
+          <label>一次減速比 <input id="inGearRatio" type="text" inputmode="decimal"></label>
+          <button class="small" id="btnGearSet">保存</button>
+        </div>
+        <div class="calib">
+          <label>スパー <input id="inSpurTeeth" class="short" type="text" inputmode="numeric"> T</label>
+          <label>÷ ピニオン <input id="inPinionTeeth" class="short" type="text" inputmode="numeric"> T</label>
+          <button class="small" id="btnGearCalc" title="歯数から一次減速比を計算して入力欄に入れます（保存は「保存」）">比を計算</button>
+        </div>
+        <p class="note">スパー回転数 = 60 ÷（パルス間隔 × 磁石の数）、モーター回転数 = スパー回転数 × 一次減速比（スパー歯数 ÷ ピニオン歯数）。</p>
+      </div>
+    </section>
+
     <section class="panel">
       <h2>ESP32 診断（1 秒ごと）</h2>
       <table class="kv" id="diag">
@@ -165,6 +208,9 @@
         <tr class="nav-only hidden"><th>IMU 欠落ティック / ヨーリセット</th><td id="dNavGaps">-</td></tr>
         <tr class="nav-only hidden"><th>ヨー記録 未送信 / リング上書き欠落</th><td id="dNavBacklog">-</td></tr>
         <tr class="traj-only hidden"><th>軌跡に加えなかった読み取り（起動から）</th><td id="dTrajSkipped">-</td></tr>
+        <tr class="tof-only hidden"><th>VL53L4CD 周波数 / I2C 読出し時間（最大）</th><td id="dTofRate">-</td></tr>
+        <tr class="tof-only hidden"><th>VL53L4CD 測定数 / 無効値 / 読出しエラー</th><td id="dTofErr">-</td></tr>
+        <tr class="hall-only hidden"><th>ホールパルス / ノイズとして除外 / 1 周期 16 超</th><td id="dHall">-</td></tr>
       </table>
     </section>
 

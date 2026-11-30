@@ -41,7 +41,7 @@
  *   5  uint8     PAW3395 sample count (0..64)
  *   6  uint8     IMU frame size in bytes (32)
  *   7  uint8     IMU frame count (0..64)
- *  16  uint8     navigation record size in bytes (68)
+ *  16  uint8     navigation record size in bytes (92)
  *  17  uint8     navigation record count (0..64)
  *  18  uint16    reserved (0)
  * The PAW3395 samples (same 16-byte layout as above) are followed by the IMU
@@ -59,7 +59,7 @@
  *  29  uint8     reserved (0)
  *  30  uint16    BMI270 samples lost just before this frame (FIFO overflow, I2C error)
  *
- * Navigation record (68 bytes, one per PAW3395 sample, computed on the ESP32):
+ * Navigation record (92 bytes, one per PAW3395 sample, computed or read on the ESP32 in that tick):
  *   0  uint32    PAW3395 sample sequence of the tick
  *   4  uint32    timestamp in microseconds (that sample's)
  *   8  uint32    sequence of the newest IMU frame used
@@ -79,9 +79,18 @@
  *  56  float32   body centre position, road X [mm]
  *  60  float32   body centre position, road Y [mm]
  *  64  float32   PAW3395 path length since the last reset [mm]
+ *  68  uint16    VL53L4CD distance of the newest measurement [mm] (raw)
+ *  70  uint8     its range status (0 = valid; 1, 2, 6 = warnings; 255 = none; ST ULD codes)
+ *  71  uint8     aux flags (RIDE_FLAG_* bits 0-3, SPUR_FLAG_* bits 4-6)
+ *  72  uint16    VL53L4CD signal rate [kcps]
+ *  74  uint16    VL53L4CD sigma [1/4 mm]
+ *  76  float32   ride height [mm] = moving average of the valid distances + offset (NaN = none recent)
+ *  80  uint32    DRV5033 pulses since boot
+ *  84  float32   spur gear speed [rpm]
+ *  88  float32   motor speed [rpm] = spur gear speed * primary reduction ratio
  * Road frame: X/Y = vehicle forward/right at the last reset, origin = body
  * centre at the last reset (see trajectory.h).  Early phase 6 builds sent
- * 40-byte records (up to offset 39).
+ * 40-byte records (up to offset 39) and then 68-byte records (up to offset 67).
  *
  * Protocol version 2 (early phase 6 builds) is version 3 without the
  * navigation block, with a 16-byte header.
@@ -92,7 +101,7 @@
 #define MOTION_PROTOCOL_HEADER_SIZE_IMU 20
 #define MOTION_PROTOCOL_SAMPLE_SIZE 16
 #define MOTION_PROTOCOL_IMU_FRAME_SIZE 32
-#define MOTION_PROTOCOL_NAV_RECORD_SIZE 68
+#define MOTION_PROTOCOL_NAV_RECORD_SIZE 92
 #define MOTION_PROTOCOL_MAX_SAMPLES 64
 #define MOTION_PROTOCOL_MAX_IMU_FRAMES 64
 #define MOTION_PROTOCOL_MAX_NAV_RECORDS 64

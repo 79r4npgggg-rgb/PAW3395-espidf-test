@@ -1,6 +1,8 @@
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 
+#include "driver/i2c_master.h"
 #include "esp_err.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -17,17 +19,45 @@
 #include "nvs_flash.h"
 #include "paw3395.h"
 #include "raw_web.h"
+#include "ride_height.h"
 #include "sd_logger.h"
+#include "spur_speed.h"
 
 static const char *TAG = "paw3395_test";
 
 #if CONFIG_PAW3395_TEST_PHASE_IMU_MONITOR
-/* Runs in the PAW3395 sampling task right after each PAW3395 read. */
+/* Runs in the PAW3395 sampling task right after each PAW3395 read: BMI270 FIFO, VL53L4CD and
+ * spur gear pulses of this tick, then yaw/trajectory with everything stored in one record. */
 static void imu_monitor_tick(const motion_sample_t *sample)
 {
     const imu_frame_t *frames = NULL;
     const size_t count = imu_logger_poll(sample->sequence, &frames);
-    nav_logger_update(sample, frames, count);
+    ride_height_output_t ride;
+    ride_height_poll(sample->timestamp_us, &ride);
+    spur_speed_output_t spur;
+    spur_speed_update(&spur);
+    const nav_aux_t aux = {
+        .tof_distance_mm = ride.distance_mm,
+        .tof_status = ride.range_status,
+        .flags = (uint8_t)(ride.flags | spur.flags),
+        .tof_signal_kcps = ride.signal_kcps,
+        .tof_sigma_q2 = ride.sigma_q2,
+        .ride_height_mm = ride.height_mm,
+        .hall_pulses = spur.pulses,
+        .spur_rpm = spur.spur_rpm,
+        .motor_rpm = spur.motor_rpm,
+    };
+    nav_logger_update(sample, frames, count, &aux);
+}
+
+static bool pin_in(int pin, const int *pins, size_t count)
+{
+    for (size_t i = 0; i < count; ++i) {
+        if (pins[i] == pin) {
+            return true;
+        }
+    }
+    return false;
 }
 #endif
 
@@ -187,19 +217,84 @@ void app_main(void)
     const int paw3395_pins[] = {
         PAW3395_PIN_SCLK, PAW3395_PIN_MOSI, PAW3395_PIN_MISO, PAW3395_PIN_NCS, PAW3395_PIN_NRESET,
     };
-    bool imu_pins_free = imu_config.bmi270.sda_gpio != imu_config.bmi270.scl_gpio;
-    for (size_t i = 0; i < sizeof(paw3395_pins) / sizeof(paw3395_pins[0]); ++i) {
-        if (paw3395_pins[i] == imu_config.bmi270.sda_gpio || paw3395_pins[i] == imu_config.bmi270.scl_gpio) {
-            imu_pins_free = false;
+    const size_t paw3395_pin_count = sizeof(paw3395_pins) / sizeof(paw3395_pins[0]);
+    const bool i2c_pins_free = imu_config.bmi270.sda_gpio != imu_config.bmi270.scl_gpio &&
+                               !pin_in(imu_config.bmi270.sda_gpio, paw3395_pins, paw3395_pin_count) &&
+                               !pin_in(imu_config.bmi270.scl_gpio, paw3395_pins, paw3395_pin_count);
+    /* One I2C bus for the BMI270 and the VL53L4CD (daisy-chained STEMMA QT / Qwiic boards). */
+    i2c_master_bus_handle_t i2c_bus = NULL;
+    if (!i2c_pins_free) {
+        ESP_LOGE(TAG, "I2C pins SDA=GPIO%d SCL=GPIO%d conflict with the PAW3395 wiring; IMU and ride height disabled",
+                 imu_config.bmi270.sda_gpio, imu_config.bmi270.scl_gpio);
+    } else {
+        const i2c_master_bus_config_t bus_config = {
+            .i2c_port = -1,
+            .sda_io_num = imu_config.bmi270.sda_gpio,
+            .scl_io_num = imu_config.bmi270.scl_gpio,
+            .clk_source = I2C_CLK_SRC_DEFAULT,
+            .glitch_ignore_cnt = 7,
+            /* The sensor boards have their own pull-ups; the internal ones only add margin. */
+            .flags.enable_internal_pullup = true,
+        };
+        const esp_err_t bus_err = i2c_new_master_bus(&bus_config, &i2c_bus);
+        if (bus_err != ESP_OK) {
+            ESP_LOGE(TAG, "I2C bus on SDA=GPIO%d SCL=GPIO%d failed: %s", imu_config.bmi270.sda_gpio,
+                     imu_config.bmi270.scl_gpio, esp_err_to_name(bus_err));
+            i2c_bus = NULL;
         }
     }
     bool imu_ok = false;
-    if (!imu_pins_free) {
-        ESP_LOGE(TAG, "IMU I2C pins SDA=GPIO%d SCL=GPIO%d conflict with the PAW3395 wiring; IMU disabled",
-                 imu_config.bmi270.sda_gpio, imu_config.bmi270.scl_gpio);
-    } else {
-        imu_ok = imu_logger_init(&imu_config) == ESP_OK;
+    if (i2c_bus != NULL || imu_config.synthetic) {
+        imu_logger_config_t shared_config = imu_config;
+        shared_config.bmi270.bus = i2c_bus;
+        imu_ok = imu_logger_init(&shared_config) == ESP_OK;
     }
+
+    const ride_height_config_t ride_config = {
+#if CONFIG_PAW3395_TOF_ENABLE
+        .enabled = true,
+        .address = CONFIG_PAW3395_TOF_I2C_ADDRESS,
+        .scl_hz = CONFIG_PAW3395_IMU_I2C_HZ,
+        .timing_budget_ms = CONFIG_PAW3395_TOF_TIMING_BUDGET_MS,
+        .avg_window = CONFIG_PAW3395_TOF_AVG_WINDOW,
+        .offset_mm = (float)CONFIG_PAW3395_TOF_OFFSET_MM,
+#else
+        .enabled = false,
+        .timing_budget_ms = 10,
+        .avg_window = 1,
+#endif
+        .synthetic = imu_config.synthetic,
+    };
+    ride_height_init(&ride_config, i2c_bus);
+
+    spur_speed_config_t spur_config = {
+#if CONFIG_PAW3395_HALL_ENABLE
+        .enabled = true,
+        .gpio = CONFIG_PAW3395_HALL_GPIO,
+#if CONFIG_PAW3395_HALL_PULLUP
+        .pullup = true,
+#endif
+        .pulses_per_rev = CONFIG_PAW3395_HALL_PULSES_PER_REV,
+        .gear_ratio = strtof(CONFIG_PAW3395_HALL_GEAR_RATIO, NULL),
+        .timeout_ms = CONFIG_PAW3395_HALL_TIMEOUT_MS,
+        .min_interval_us = CONFIG_PAW3395_HALL_MIN_INTERVAL_US,
+#else
+        .enabled = false,
+        .gpio = -1,
+        .pulses_per_rev = 1,
+        .gear_ratio = 1.0f,
+        .timeout_ms = 1000,
+#endif
+        .synthetic = imu_config.synthetic,
+    };
+    if (spur_config.enabled && !spur_config.synthetic &&
+        (pin_in(spur_config.gpio, paw3395_pins, paw3395_pin_count) || spur_config.gpio == imu_config.bmi270.sda_gpio ||
+         spur_config.gpio == imu_config.bmi270.scl_gpio)) {
+        ESP_LOGE(TAG, "hall input GPIO%d is already used by the PAW3395 or I2C wiring; spur gear speed disabled",
+                 spur_config.gpio);
+        spur_config.enabled = false;
+    }
+    spur_speed_init(&spur_config);
 
     imu_logger_info_t imu_info;
     imu_logger_get_info(&imu_info);
@@ -250,24 +345,29 @@ void app_main(void)
     esp_err_t err = nav_logger_init(&nav_config);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "yaw/trajectory unavailable (%s); raw data streaming continues", esp_err_to_name(err));
-    } else {
-        /* Load the saved PAW3395 scale before the first read so no motion uses the default.
-         * motion_wifi_start() initialises NVS again later, which is harmless. */
-        esp_err_t nvs_err = nvs_flash_init();
-        if (nvs_err == ESP_ERR_NVS_NO_FREE_PAGES || nvs_err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-            nvs_err = nvs_flash_erase();
-            if (nvs_err == ESP_OK) {
-                nvs_err = nvs_flash_init();
-            }
-        }
+    }
+    /* Load the saved PAW3395 scale, ride height offset/average and gear settings before the first
+     * read so that nothing uses the defaults.  motion_wifi_start() initialises NVS again later,
+     * which is harmless. */
+    esp_err_t nvs_err = nvs_flash_init();
+    if (nvs_err == ESP_ERR_NVS_NO_FREE_PAGES || nvs_err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        nvs_err = nvs_flash_erase();
         if (nvs_err == ESP_OK) {
-            nav_logger_load_settings();
-        } else {
-            ESP_LOGE(TAG, "NVS unavailable (%s): the saved PAW3395 scale cannot be loaded", esp_err_to_name(nvs_err));
+            nvs_err = nvs_flash_init();
         }
     }
+    if (nvs_err == ESP_OK) {
+        if (err == ESP_OK) {
+            nav_logger_load_settings();
+        }
+        ride_height_load_settings();
+        spur_speed_load_settings();
+    } else {
+        ESP_LOGE(TAG, "NVS unavailable (%s): saved settings cannot be loaded", esp_err_to_name(nvs_err));
+    }
 
-    /* The sampling task reads the PAW3395, drains the BMI270 FIFO and updates yaw and trajectory every period. */
+    /* The sampling task reads the PAW3395, drains the BMI270 FIFO, reads the VL53L4CD and the spur
+     * gear pulses, and updates yaw and trajectory every period. */
     const motion_logger_config_t logger_config = {
         .period_ms = CONFIG_PAW3395_MONITOR_SAMPLE_PERIOD_MS,
         .ring_samples = CONFIG_PAW3395_MONITOR_RING_SAMPLES,
@@ -290,11 +390,13 @@ void app_main(void)
     ESP_LOGI(TAG, "free internal RAM after start-up: %u bytes",
              (unsigned int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 
-    /* Serial check of the IMU, the yaw and the trajectory: summary lines once per second. */
+    /* Serial check of the sensors, the yaw and the trajectory: summary lines once per second. */
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(1000));
         imu_logger_log_summary();
         nav_logger_log_summary();
+        ride_height_log_summary();
+        spur_speed_log_summary();
     }
 #else
 #error "Select a PAW3395 test phase in menuconfig"

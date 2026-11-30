@@ -39,9 +39,12 @@ config PAW3395_TEST_PHASE_IMU_MONITOR
     help
         Phase 5 plus a Bosch BMI270 IMU on I2C.  The sampling task reads the
         PAW3395 and the BMI270 FIFO every period and streams both to the
-        browser (WebSocket protocol v2), where they can be saved as CSV.
-        microSD and BLE are not started.  If the BMI270 does not respond, the
-        PAW3395 part keeps running and the page shows the IMU as absent.
+        browser (WebSocket protocol v3), where they can be saved as CSV.
+        A VL53L4CD ride-height sensor on the same I2C bus and a DRV5033 hall
+        switch on the spur gear are read in the same task when enabled.
+        microSD and BLE are not started.  If the BMI270 or the other sensors
+        do not respond, the PAW3395 part keeps running and the page shows
+        them as absent.
 
 endchoice
 
@@ -182,7 +185,7 @@ config PAW3395_IMU_SDA_GPIO
     default 5
     help
         XIAO ESP32-S3 D4 / GPIO5: the SDA pin of the STEMMA QT port on the
-        Adafruit Terminal Block BFF.
+        Adafruit Terminal Block BFF.  The bus is shared with the VL53L4CD.
 
 config PAW3395_IMU_SCL_GPIO
     int "I2C SCL GPIO"
@@ -348,11 +351,12 @@ config PAW3395_NAV_RING_SAMPLES
     range 256 8192
     default 1024
     help
-        Rounded up to a power of two; 68 bytes each in internal RAM.  One
+        Rounded up to a power of two; 92 bytes each in internal RAM (yaw,
+        trajectory, ride height and spur gear speed of one tick).  One
         record per PAW3395 sample, so 1024 is about 10 s of resume history at
         100 Hz.  The yaw and trajectory keep being computed on the ESP32
         during a longer Wi-Fi outage; only the records sent to the page are
-        lost.
+        lost.  If internal RAM is short the ring is made smaller (logged).
 
 endmenu
 
@@ -401,6 +405,115 @@ config PAW3395_TRAJ_OFFSET_CORRECTION
         mounting offset; the centre starts at the origin and the PAW3395 at
         its offset.  No: both trajectories are the PAW3395 one, starting at
         the origin.
+
+endmenu
+
+menu "Ride height: VL53L4CD (phase 6)"
+    depends on PAW3395_TEST_PHASE_IMU_MONITOR
+
+config PAW3395_TOF_ENABLE
+    bool "Read a VL53L4CD time-of-flight sensor"
+    default y
+    help
+        On the same I2C bus as the BMI270 (daisy-chained through the
+        STEMMA QT / Qwiic connectors).  If it does not respond at start-up,
+        everything else keeps running and the page shows it as absent.
+
+config PAW3395_TOF_I2C_ADDRESS
+    hex "VL53L4CD I2C address"
+    depends on PAW3395_TOF_ENABLE
+    range 0x08 0x77
+    default 0x29
+
+config PAW3395_TOF_TIMING_BUDGET_MS
+    int "Timing budget (ms): one measurement per budget"
+    depends on PAW3395_TOF_ENABLE
+    range 10 200
+    default 10
+    help
+        Continuous ranging: 10 ms = 100 Hz.  A longer budget gives less noise
+        per measurement.  Each measurement is read in the next 10 ms tick; at
+        100 Hz the sensor clock drifts against the tick, so a tick now and
+        then has none and the next one the newest of two.
+
+config PAW3395_TOF_AVG_WINDOW
+    int "Moving average: measurements (default until set on the page)"
+    depends on PAW3395_TOF_ENABLE
+    range 1 64
+    default 5
+    help
+        The ride height is the mean of this many newest valid measurements
+        (1 = no averaging).  It can be changed on the monitor page, which
+        saves it in NVS.  The raw distance is always recorded as well.
+
+config PAW3395_TOF_OFFSET_MM
+    int "Offset added to the distance (mm, default until set on the page)"
+    depends on PAW3395_TOF_ENABLE
+    range -1000 1000
+    default 0
+    help
+        Ride height = averaged distance + offset.  Normally set on the
+        monitor page by entering the measured ride height of the car at
+        rest (saved in NVS).
+
+endmenu
+
+menu "Spur gear speed: DRV5033 hall switch (phase 6)"
+    depends on PAW3395_TEST_PHASE_IMU_MONITOR
+
+config PAW3395_HALL_ENABLE
+    bool "Count spur gear pulses from a DRV5033"
+    default y
+
+config PAW3395_HALL_GPIO
+    int "DRV5033 output GPIO"
+    depends on PAW3395_HALL_ENABLE
+    range 0 48
+    default 4
+    help
+        XIAO ESP32-S3 D3 / GPIO4.  The DRV5033 output is open drain and low
+        while a magnet is near: pull it up to 3.3 V (10 kOhm recommended; the
+        internal pull-up below is weak).  Each falling edge counts as one
+        pulse.  Do not use the PAW3395 pins (GPIO1, 2, 7, 8, 9), the I2C pins,
+        or GPIO43/44 (serial console).
+
+config PAW3395_HALL_PULLUP
+    bool "Enable the internal pull-up on that GPIO"
+    depends on PAW3395_HALL_ENABLE
+    default y
+
+config PAW3395_HALL_PULSES_PER_REV
+    int "Magnets on the spur gear (pulses per revolution; default until set on the page)"
+    depends on PAW3395_HALL_ENABLE
+    range 1 64
+    default 1
+    help
+        The DRV5033 reacts to either pole, so each magnet gives one pulse.
+
+config PAW3395_HALL_GEAR_RATIO
+    string "Primary reduction ratio, spur teeth / pinion teeth (default until set on the page)"
+    depends on PAW3395_HALL_ENABLE
+    default "1.0"
+    help
+        Motor rpm = spur gear rpm x this ratio (0.1 to 100).  Normally set on
+        the monitor page, which saves it in NVS.
+
+config PAW3395_HALL_TIMEOUT_MS
+    int "Stopped after no pulse for (ms)"
+    depends on PAW3395_HALL_ENABLE
+    range 50 10000
+    default 1000
+    help
+        The slowest speed shown is 60000 / (this x pulses per revolution)
+        rpm; slower turning reads 0.
+
+config PAW3395_HALL_MIN_INTERVAL_US
+    int "Ignore an edge this soon after the previous one (us)"
+    depends on PAW3395_HALL_ENABLE
+    range 0 100000
+    default 100
+    help
+        Noise filter.  100 us allows up to 600000 / pulses per revolution rpm.
 
 endmenu
 

@@ -3,7 +3,8 @@
 
 Serves main/web/* and implements the same HTTP + WebSocket protocol as the
 phase 5 firmware (v1) or, with --imu, the phase 6 firmware (v3: BMI270 frames
-and yaw records).  See main/motion_protocol.h.  Python standard library only.
+and yaw records with trajectory, ride height and spur gear speed).  See
+main/motion_protocol.h.  Python standard library only.
 
     python tools/mock_device.py --port 8080
     python tools/mock_device.py --port 8080 --imu
@@ -14,6 +15,7 @@ Fault injection for testing the browser side:
     --disconnect-every S  close the WebSocket every S seconds (tests resume)
     --stall-at S          stop sending for --stall-seconds once, S seconds after connect
     --imu-lose-every N    with --imu, lose 3 BMI270 frames inside the "sensor" every N frames
+    --no-tof / --no-hall  with --imu, report the VL53L4CD / the hall input as absent
 
 The simulated car alternates 3 s of driving (with left/right turns) and 3 s
 standing still, so the yaw calibration and stop detection can be seen.
@@ -40,7 +42,7 @@ HEADER = struct.Struct("<2sBBBBHII")
 HEADER_IMU = struct.Struct("<2sBBBBBBIIBBH")
 SAMPLE = struct.Struct("<IIhhBBBB")
 IMU_FRAME = struct.Struct("<IIII3h3hBBH")
-NAV_RECORD = struct.Struct("<IIIfffffHHB3x7f")
+NAV_RECORD = struct.Struct("<IIIfffffHHB3x7fHBBHHfIff")
 MAX_SAMPLES = 64
 MAX_IMU_FRAMES = 64
 MAX_NAV_RECORDS = 64
@@ -60,6 +62,13 @@ YAW_FLAG_RESET = 0x0040
 YAW_FLAG_TILT_GYRO_ONLY = 0x0100
 YAW_FLAG_PAW_INVALID = 0x0200
 NAV_FLAG_TRAJ_SKIPPED = 0x0400
+# main/ride_height.h RIDE_FLAG_*, main/spur_speed.h SPUR_FLAG_*
+AUX_TOF_NEW = 0x01
+AUX_TOF_VALID = 0x02
+AUX_TOF_ABSENT = 0x08
+AUX_HALL_PULSE = 0x10
+AUX_HALL_STOPPED = 0x20
+AUX_HALL_ABSENT = 0x40
 NAV_CONFIG = {"still_gyro_dps": 2.0, "still_acc_g": 0.05, "still_paw_counts": 1, "still_min_squal": 20,
               "still_hold_ms": 500, "still_correction": True, "bias_tau_ms": 2000, "tilt_tau_ms": 1000,
               "tilt_gate_g": 0.1, "paw_axes": ["+X", "+Y"], "mount_x_mm": -180.0, "mount_y_mm": 0.0,
@@ -275,6 +284,120 @@ class MockTraj:
         return (wdx, wdy, self.sx, self.sy, cx, cy, self.dist), skipped
 
 
+class MockRide:
+    """Python rendition of main/ride_height.c with a simulated VL53L4CD (100 Hz, its clock 0.4 % slow)."""
+
+    def __init__(self, present, budget_ms=10, ppm=-4000):
+        self.present = present
+        self.budget_ms = budget_ms
+        self.period_us = budget_ms * 1000 * (1 - ppm * 1e-6)
+        self.max_gap_us = max(200_000, budget_ms * 1000 * 20)
+        self.default_window = 5
+        self.avg_window = self.default_window
+        self.offset_mm = 0.0
+        self.offset_saved = False
+        self.values = collections.deque(maxlen=self.avg_window)
+        self.last_valid_us = None
+        self.next_us = None
+        self.last = None  # (distance, status, signal kcps, sigma 1/4 mm)
+        self.measurements = 0
+        self.invalid = 0
+        self.times = collections.deque()
+
+    def set_window(self, window):
+        self.avg_window = window
+        self.values = collections.deque(maxlen=window)
+
+    def poll(self, now_us):
+        """Returns (distance, status, flags, signal, sigma, height) of this tick."""
+        if not self.present:
+            return 0, 255, AUX_TOF_ABSENT, 0, 0, math.nan
+        flags = 0
+        if self.next_us is None:
+            self.next_us = now_us
+        ready = None
+        while self.next_us <= now_us:  # an unread measurement is replaced by the next one
+            ready = self.next_us
+            self.next_us += self.period_us
+        if ready is not None:
+            flags |= AUX_TOF_NEW
+            t = ready / 1e6
+            moving = 1.0 if math.sin(2 * math.pi * t / 6.0) > 0 else 0.0
+            distance = 40.0 + 3.0 * math.sin(2 * math.pi * 0.5 * t) + 1.5 * moving + random.gauss(0, 0.7)
+            status = 2 if t % 4.0 < 0.05 else 0  # a short dropout every 4 s
+            self.last = (int(round(distance)), status, 4000 + random.randint(-200, 200), 6)
+            self.measurements += 1
+            self.times.append(now_us)
+            while len(self.times) > 2 and self.times[-1] - self.times[0] > 1_000_000:
+                self.times.popleft()
+            if status == 0:
+                if self.last_valid_us is not None and now_us - self.last_valid_us > self.max_gap_us:
+                    self.values.clear()
+                self.values.append(self.last[0])
+                self.last_valid_us = now_us
+            else:
+                self.invalid += 1
+        if self.last and self.last[1] == 0:
+            flags |= AUX_TOF_VALID
+        recent = self.last_valid_us is not None and now_us - self.last_valid_us <= self.max_gap_us
+        height = sum(self.values) / len(self.values) + self.offset_mm if recent and self.values else math.nan
+        d, s, sig, sigma = self.last if self.last else (0, 255, 0, 0)
+        return d, s, flags, sig, sigma, height
+
+
+class MockSpur:
+    """Python rendition of main/spur_speed.c + rpm_meter.c with one magnet on a simulated spur gear."""
+
+    def __init__(self, present, timeout_ms=1000):
+        self.present = present
+        self.ppr = 1               # setting used for the rpm
+        self.ratio = 1.0
+        self.settings_saved = False
+        self.timeout_us = timeout_ms * 1000
+        self.phase = 0.0
+        self.last_t = None
+        self.pulses = 0
+        self.have_edge = False
+        self.last_edge = 0.0
+        self.rpm = 0.0
+
+    def update(self, now_us, true_rpm):
+        """Returns (pulses, spur rpm, motor rpm, flags) of this tick."""
+        if not self.present:
+            return 0, 0.0, 0.0, AUX_HALL_ABSENT
+        edges = []
+        if self.last_t is not None:
+            span = now_us - self.last_t
+            step = true_rpm / 60.0 * span / 1e6  # one physical magnet
+            nxt = self.phase + step
+            e = math.floor(self.phase) + 1.0
+            while step > 0 and e <= nxt:
+                edges.append(self.last_t + (e - self.phase) / step * span)
+                e += 1.0
+            self.phase = nxt - math.floor(nxt)
+        self.last_t = now_us
+        stopped = False
+        if edges:
+            total, n = 0.0, 0
+            prev = self.last_edge if self.have_edge else None
+            for e in edges:
+                if prev is not None and 0 < e - prev <= self.timeout_us:
+                    total += e - prev
+                    n += 1
+                prev = e
+            self.have_edge = True
+            self.last_edge = edges[-1]
+            self.rpm = 60e6 * n / (total * self.ppr) if n else 0.0
+        elif not self.have_edge or now_us - self.last_edge > self.timeout_us:
+            self.rpm = 0.0
+            stopped = True
+        elif self.rpm > 0 and now_us > self.last_edge:
+            self.rpm = min(self.rpm, 60e6 / ((now_us - self.last_edge) * self.ppr))
+        self.pulses += len(edges)
+        flags = (AUX_HALL_PULSE if edges else 0) | (AUX_HALL_STOPPED if stopped else 0)
+        return self.pulses, self.rpm, self.rpm * self.ratio, flags
+
+
 class Sampler:
     """Generates samples on a fixed schedule into a ring buffer, like motion_logger.
 
@@ -316,6 +439,8 @@ class Sampler:
             self.nav_resets = 0
             self.nav_last_still_us = None
             self.nav_reset_requested = False
+            self.ride = MockRide(present=not imu.no_tof)
+            self.spur = MockSpur(present=not imu.no_hall)
 
     def now_us(self):
         return self.boot_us + int((time.monotonic() - self.t0) * 1e6)
@@ -398,7 +523,12 @@ class Sampler:
                 traj, skipped = self.traj.update(tdx, tdy, record[3], yaw_valid)
                 if skipped:
                     record = record[:8] + (record[8] | NAV_FLAG_TRAJ_SKIPPED,) + record[9:]
-                record = record + traj
+                ride = self.ride.poll(ts)
+                spur_rpm = 600.0 * max(0.0, math.sin(2 * math.pi * t / 6.0))
+                spur = self.spur.update(ts, spur_rpm)
+                aux = (ride[0], ride[1], ride[2] | spur[3], ride[3], ride[4], ride[5], spur[0] & 0xFFFFFFFF,
+                       spur[1], spur[2])
+                record = record + traj + aux
                 if record[8] & YAW_FLAG_STATIONARY:
                     if self.nav_last_still_us is None or ts - self.nav_last_still_us > 2 * self.period_us:
                         self.nav_still_periods += 1
@@ -595,6 +725,34 @@ class MockDevice:
                             print("scale set to", value, "counts/m")
                         else:
                             print("rejected scale", value)
+                    elif message.get("cmd") == "set_ride" and s.imu:
+                        offset = message.get("offset_mm")
+                        window = message.get("avg")
+                        if ((offset is None and window is None) or
+                                (offset is not None and not -1000 <= float(offset) <= 1000) or
+                                (window is not None and not (isinstance(window, int) and 1 <= window <= 64))):
+                            print("rejected ride height settings", message)
+                        else:
+                            if offset is not None:
+                                s.ride.offset_mm = float(offset)
+                                s.ride.offset_saved = True
+                            if window is not None:
+                                s.ride.set_window(window)
+                            print("ride height: offset", s.ride.offset_mm, "mm, average of", s.ride.avg_window)
+                    elif message.get("cmd") == "set_gear" and s.imu:
+                        ppr = message.get("ppr")
+                        ratio = message.get("ratio")
+                        if ((ppr is None and ratio is None) or
+                                (ppr is not None and not (isinstance(ppr, int) and 1 <= ppr <= 64)) or
+                                (ratio is not None and not 0.1 <= float(ratio) <= 100)):
+                            print("rejected gear settings", message)
+                        else:
+                            if ppr is not None:
+                                s.spur.ppr = ppr
+                            if ratio is not None:
+                                s.spur.ratio = float(ratio)
+                            s.spur.settings_saved = True
+                            print("gear: %d pulse(s)/rev, ratio %.4f" % (s.spur.ppr, s.spur.ratio))
                     elif message.get("cmd") == "stream":
                         s.produce_until_now()
                         state["cursor"] = message.get("from", s.next_seq)
@@ -621,6 +779,17 @@ class MockDevice:
             hello["nav"] = dict(NAV_CONFIG, record_size=NAV_RECORD.size, ring_samples=s.nav_ring_samples,
                                 next_seq=s.nav_next_seq, counts_per_m=round(s.traj.counts_per_m, 2),
                                 scale_saved=s.traj.scale_saved)
+            r = s.ride
+            hello["tof"] = {"enabled": True, "present": r.present, "synthetic": True, "address": 0x29,
+                            "model_id": 0xEBAA if r.present else 0, "timing_budget_ms": r.budget_ms,
+                            "avg_window": r.avg_window, "offset_mm": round(r.offset_mm, 2),
+                            "offset_saved": r.offset_saved, "default_avg_window": r.default_window,
+                            "default_offset_mm": 0.0}
+            g = s.spur
+            hello["hall"] = {"enabled": True, "present": g.present, "synthetic": True, "gpio": 4,
+                             "pulses_per_rev": g.ppr, "gear_ratio": round(g.ratio, 4),
+                             "settings_saved": g.settings_saved, "default_pulses_per_rev": 1,
+                             "default_gear_ratio": 1.0, "timeout_ms": g.timeout_us // 1000, "min_interval_us": 100}
         writer.write(ws_frame(0x1, json.dumps(hello).encode()))
         packet_seq = 0
         packets = 0
@@ -705,6 +874,19 @@ class MockDevice:
                             "nav_ring_lost": nav_ring_lost,
                             "nav_counts_per_m": round(s.traj.counts_per_m, 2),
                             "nav_scale_saved": s.traj.scale_saved, "nav_traj_skipped": s.traj.skipped_total})
+                        r, g = s.ride, s.spur
+                        rt = list(r.times)
+                        latest = s.nav_ring[(s.nav_next_seq - 1) % s.nav_ring_samples] if s.nav_next_seq else None
+                        height = latest[-4] if latest else math.nan
+                        status.update({
+                            "tof_measurements": r.measurements, "tof_invalid": r.invalid, "tof_read_errors": 0,
+                            "tof_window_measurements": max(0, len(rt) - 1),
+                            "tof_window_us": (rt[-1] - rt[0]) if len(rt) > 1 else 0, "tof_max_read_us": 520,
+                            "tof_height_mm": None if math.isnan(height) else round(height, 2),
+                            "tof_avg_window": r.avg_window, "tof_offset_mm": round(r.offset_mm, 2),
+                            "tof_offset_saved": r.offset_saved, "hall_pulses": g.pulses, "hall_glitches": 0,
+                            "hall_overflows": 0, "hall_spur_rpm": round(g.rpm, 1), "hall_pulses_per_rev": g.ppr,
+                            "hall_gear_ratio": round(g.ratio, 4), "hall_settings_saved": g.settings_saved})
                     writer.write(ws_frame(0x1, json.dumps(status).encode()))
                 await writer.drain()
         except (ConnectionError, asyncio.IncompleteReadError):
@@ -735,6 +917,8 @@ async def main():
     parser.add_argument("--imu-ppm", type=float, default=3000,
                         help="BMI270 clock error vs ESP32 (makes some ticks read 0 or 2 frames)")
     parser.add_argument("--imu-lose-every", type=int, default=0)
+    parser.add_argument("--no-tof", action="store_true", help="with --imu, report the VL53L4CD as absent")
+    parser.add_argument("--no-hall", action="store_true", help="with --imu, report the hall input as absent")
     parser.add_argument("--gzip", action="store_true",
                         help="send the page gzip-compressed (Content-Encoding: gzip), as the firmware does")
     args = parser.parse_args()

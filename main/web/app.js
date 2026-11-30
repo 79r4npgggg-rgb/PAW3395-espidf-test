@@ -12,6 +12,7 @@ const SAMPLE_SIZE = 16;
 const IMU_FRAME_SIZE = 32;
 const NAV_RECORD_SIZE = 40;
 const NAV_RECORD_SIZE_TRAJ = 68; // with the road-frame trajectory
+const NAV_RECORD_SIZE_AUX = 92; // with ride height (VL53L4CD) and spur gear speed (DRV5033)
 const FLAG_READ_ERROR = 0x01;
 const FLAG_SYNTHETIC = 0x02;
 const FLAG_LATE = 0x04;
@@ -33,6 +34,14 @@ const NAV_FLAG_GYRO_SATURATED = 0x0080;
 const NAV_FLAG_TILT_GYRO_ONLY = 0x0100;
 const NAV_FLAG_PAW_INVALID = 0x0200;
 const NAV_FLAG_TRAJ_SKIPPED = 0x0400;
+// Aux flags of the chassis sensors (main/ride_height.h RIDE_FLAG_*, main/spur_speed.h SPUR_FLAG_*).
+const AUX_TOF_NEW = 0x01;
+const AUX_TOF_VALID = 0x02;
+const AUX_TOF_ERROR = 0x04;
+const AUX_TOF_ABSENT = 0x08;
+const AUX_HALL_PULSE = 0x10;
+const AUX_HALL_STOPPED = 0x20;
+const AUX_HALL_ABSENT = 0x40;
 const U32 = 4294967296;
 
 function decodePacket(buffer) {
@@ -117,6 +126,20 @@ function decodePacket(buffer) {
         dist: view.getFloat32(o + 64, true),
       };
     }
+    r.aux = null;
+    if (navSize >= NAV_RECORD_SIZE_AUX) {
+      r.aux = {
+        dist: view.getUint16(o + 68, true),
+        status: view.getUint8(o + 70),
+        flags: view.getUint8(o + 71),
+        signal: view.getUint16(o + 72, true),
+        sigma: view.getUint16(o + 74, true) / 4,
+        height: view.getFloat32(o + 76, true), // NaN: no recent valid measurement
+        pulses: view.getUint32(o + 80, true),
+        spur: view.getFloat32(o + 84, true),
+        motor: view.getFloat32(o + 88, true),
+      };
+    }
     nav[i] = r;
   }
   return { version, packetSeq, periodUs, samples, imu, nav };
@@ -139,24 +162,34 @@ function seqDiff(a, b) {
 }
 
 // ===================================================================
-// Formatting
+// Formatting: a fixed number of decimals (and, where given, a fixed width
+// with the sign) for each quantity, so that values do not change length and
+// the text around them does not move or wrap as they change.
 // ===================================================================
-function fmtPhys(v) {
-  if (v === null || v === undefined || !Number.isFinite(v)) return '-';
-  const a = Math.abs(v);
-  if (a === 0) return '0';
-  if (a >= 1e6 || a < 1e-4) return v.toExponential(3);
-  if (a >= 1000) return v.toFixed(1);
-  if (a >= 100) return v.toFixed(2);
-  if (a >= 1) return v.toFixed(3);
-  return v.toPrecision(4);
+function fmtNum(v, decimals, width = 0, signed = false) {
+  if (v === null || v === undefined || !Number.isFinite(v)) return '-'.padStart(width);
+  let text = v.toFixed(decimals);
+  if (/^-[0.]+$/.test(text)) text = text.slice(1); // no "-0.00"
+  if (signed && text[0] !== '-') text = '+' + text;
+  return text.padStart(width);
 }
 function fmtFixed(v, digits) {
-  return v === null || v === undefined || !Number.isFinite(v) ? '-' : v.toFixed(digits);
+  return fmtNum(v, digits);
 }
-// Integers (raw counts, nice grid steps) without decimals; anything else as fmtPhys.
+// Decimals and width for physical values of the PAW3395 axes: one count = |slope|.
+function physDigits(slope, intercept) {
+  const a = Math.abs(slope);
+  const decimals = a > 0 && Number.isFinite(a) ? Math.min(6, Math.max(0, Math.ceil(-Math.log10(a) - 1e-9) + 1)) : 3;
+  const width = fmtNum(a * 32768 + Math.abs(intercept || 0), decimals).length + 1;
+  return { decimals, width };
+}
+function physFormatter(slope, intercept) {
+  const { decimals, width } = physDigits(slope, intercept);
+  return (v) => fmtNum(v, decimals, width, true);
+}
+// Grid steps (1, 2, 5 x 10^n) without trailing zeros.
 function fmtAuto(v) {
-  return Number.isInteger(v) ? String(v) : fmtPhys(v);
+  return String(Number(v.toPrecision(6)));
 }
 function fmtDuration(seconds) {
   if (!Number.isFinite(seconds) || seconds < 0) return '-';
@@ -434,6 +467,8 @@ const imuRing = new ImuRing(32768);
 // Navigation records (protocol v3): yaw computed on the ESP32, one record per PAW3395 sample
 // ===================================================================
 let navInfo = null; // hello.nav
+let tofInfo = null; // hello.tof (ride height), with records of NAV_RECORD_SIZE_AUX bytes
+let hallInfo = null; // hello.hall (spur gear speed)
 
 const navTracker = {
   nextSeq: null,
@@ -484,7 +519,8 @@ class NavRing {
     this.cap = capacity;
     this.t = new Float64Array(capacity);
     this.v = [];
-    for (let k = 0; k < 4; k++) this.v.push(new Float32Array(capacity)); // yaw, rate, roll, pitch
+    // yaw, rate, roll, pitch, ride height (average), ride height (single measurement), spur rpm, motor rpm
+    for (let k = 0; k < 8; k++) this.v.push(new Float32Array(capacity));
     this.gap = new Uint8Array(capacity);
     this.clear();
   }
@@ -503,6 +539,12 @@ class NavRing {
     this.v[1][i] = r.rate;
     this.v[2][i] = r.roll;
     this.v[3][i] = r.pitch;
+    const a = r.aux;
+    const offset = tofInfo ? tofInfo.offset_mm : 0;
+    this.v[4][i] = a ? a.height : NaN;
+    this.v[5][i] = a && (a.flags & AUX_TOF_VALID) ? a.dist + offset : NaN;
+    this.v[6][i] = a && !(a.flags & AUX_HALL_ABSENT) ? a.spur : NaN;
+    this.v[7][i] = a && !(a.flags & AUX_HALL_ABSENT) ? a.motor : NaN;
     // A reset makes the yaw jump to 0; do not draw a line across it.
     this.gap[i] = r.gapBefore > 0 || (r.flags & NAV_FLAG_RESET) ? 1 : 0;
   }
@@ -769,7 +811,7 @@ const IMU_CSV_COLUMNS = 'imu_sequence,imu_timestamp_us,imu_elapsed_ms,imu_tick_s
 const PAW_CSV_EMPTY = ','.repeat(10); // 11 empty PAW3395 fields
 const IMU_CSV_EMPTY = ','.repeat(18); // 19 empty IMU fields (all IMU columns except imu_in_tick)
 
-const RECORD_NAV_BYTES_PER_RECORD = 59;
+const RECORD_NAV_BYTES_PER_RECORD = 83;
 function newNavChunk() {
   return {
     seq: new Uint32Array(RECORD_CHUNK),
@@ -790,11 +832,23 @@ function newNavChunk() {
     tcx: new Float32Array(RECORD_CHUNK),
     tcy: new Float32Array(RECORD_CHUNK),
     tdist: new Float32Array(RECORD_CHUNK),
+    // Ride height (VL53L4CD) and spur gear speed (DRV5033)
+    tofD: new Uint16Array(RECORD_CHUNK),
+    tofS: new Uint8Array(RECORD_CHUNK),
+    auxF: new Uint8Array(RECORD_CHUNK),
+    tofSig: new Uint16Array(RECORD_CHUNK),
+    tofSigma: new Uint16Array(RECORD_CHUNK), // 1/4 mm
+    height: new Float32Array(RECORD_CHUNK),
+    pulses: new Uint32Array(RECORD_CHUNK),
+    spur: new Float32Array(RECORD_CHUNK),
+    motor: new Float32Array(RECORD_CHUNK),
   };
 }
 const NAV_CSV_COLUMNS = 'yaw_deg,yaw_total_deg,yaw_rate_dps,roll_deg,pitch_deg,gyro_bias_z_dps,' +
   'nav_flags,nav_reset_count,nav_imu_sequence,nav_imu_gaps';
 const TRAJ_CSV_COLUMNS = 'world_dx_mm,world_dy_mm,paw_x_mm,paw_y_mm,center_x_mm,center_y_mm,distance_mm';
+const AUX_CSV_COLUMNS = 'tof_distance_mm,tof_status,tof_new,tof_signal_kcps,tof_sigma_mm,ride_height_mm,' +
+  'hall_pulses,spur_rpm,motor_rpm,aux_flags';
 
 const recorder = {
   state: 'idle', // idle | recording | stopped
@@ -819,6 +873,9 @@ const recorder = {
   // Navigation records (protocol v3 only), one per PAW3395 sample
   nav: null, // hello.nav captured at START
   navTraj: false, // records carry the road-frame trajectory
+  navAux: false, // records carry ride height and spur gear speed
+  tof: null, // hello.tof captured at START
+  hall: null, // hello.hall captured at START
   navChunks: [],
   navCount: 0,
   navLost: 0,
@@ -846,6 +903,9 @@ const recorder = {
     this.nav = this.imu && deviceInfo.nav ? deviceInfo.nav : null;
     this.navTraj = !!(this.nav && this.nav.record_size >= NAV_RECORD_SIZE_TRAJ);
     this.scaleAtStart = this.navTraj ? this.nav.counts_per_m : null;
+    this.navAux = !!(this.nav && this.nav.record_size >= NAV_RECORD_SIZE_AUX && tofInfo && hallInfo);
+    this.tof = this.navAux ? { ...tofInfo } : null;
+    this.hall = this.navAux ? { ...hallInfo } : null;
     this.navChunks = [];
     this.navCount = 0;
     this.navLost = 0;
@@ -939,6 +999,18 @@ const recorder = {
       c.tcy[i] = r.traj.cy;
       c.tdist[i] = r.traj.dist;
     }
+    if (r.aux) {
+      const a = r.aux;
+      c.tofD[i] = a.dist;
+      c.tofS[i] = a.status;
+      c.auxF[i] = a.flags;
+      c.tofSig[i] = a.signal;
+      c.tofSigma[i] = Math.round(a.sigma * 4);
+      c.height[i] = a.height;
+      c.pulses[i] = a.pulses;
+      c.spur[i] = a.spur;
+      c.motor[i] = a.motor;
+    }
     this.navCount++;
   },
   onNavGap(count) {
@@ -956,6 +1028,15 @@ const recorder = {
     if (this.navTraj) {
       text += ',' + c.tdx[i].toFixed(4) + ',' + c.tdy[i].toFixed(4) + ',' + c.tsx[i].toFixed(3) + ',' +
         c.tsy[i].toFixed(3) + ',' + c.tcx[i].toFixed(3) + ',' + c.tcy[i].toFixed(3) + ',' + c.tdist[i].toFixed(3);
+    }
+    if (this.navAux) {
+      const f = c.auxF[i];
+      const tof = !(f & AUX_TOF_ABSENT);
+      const hall = !(f & AUX_HALL_ABSENT);
+      text += ',' + (tof ? c.tofD[i] + ',' + c.tofS[i] + ',' + (f & AUX_TOF_NEW ? 1 : 0) + ',' + c.tofSig[i] + ',' +
+          (c.tofSigma[i] / 4) : ',,,,') + ',' +
+        (Number.isFinite(c.height[i]) ? c.height[i].toFixed(2) : '') + ',' +
+        (hall ? c.pulses[i] + ',' + c.spur[i].toFixed(1) + ',' + c.motor[i].toFixed(1) : ',,') + ',' + f;
     }
     return text;
   },
@@ -1021,7 +1102,7 @@ const recorder = {
         rows = [];
       }
     };
-    const navEmpty = nav ? ','.repeat(this.navTraj ? 17 : 10) : '';
+    const navEmpty = nav ? ','.repeat(10 + (this.navTraj ? 7 : 0) + (this.navAux ? 10 : 0)) : '';
     let j = 0; // next IMU frame
     let n = 0; // next navigation record
     let navOrphans = 0;
@@ -1058,7 +1139,7 @@ const recorder = {
 
     const meta = [
       ['PAW3395 Wireless Monitor CSV'],
-      ['csv_format_version', this.navTraj ? 4 : nav ? 3 : imu ? 2 : 1],
+      ['csv_format_version', this.navAux ? 5 : this.navTraj ? 4 : nav ? 3 : imu ? 2 : 1],
       ['exported_at', isoLocal(new Date())],
       ['record_start_pc', isoLocal(this.startedAt)],
       ['record_stop_pc', this.stoppedAt ? isoLocal(this.stoppedAt) : ''],
@@ -1128,6 +1209,33 @@ const recorder = {
         ['traj_offset_correction', nav.offset_correction],
       );
     }
+    if (this.navAux) {
+      const tofNow = tofInfo || this.tof;
+      const hallNow = hallInfo || this.hall;
+      meta.push(
+        ['tof_enabled', this.tof.enabled],
+        ['tof_present', this.tof.present],
+        ['tof_synthetic', this.tof.synthetic],
+        ['tof_i2c_address', '0x' + Number(this.tof.address).toString(16)],
+        ['tof_timing_budget_ms', this.tof.timing_budget_ms],
+        ['tof_avg_window_at_start', this.tof.avg_window],
+        ['tof_avg_window_at_export', tofNow.avg_window],
+        ['tof_offset_mm_at_start', this.tof.offset_mm],
+        ['tof_offset_mm_at_export', tofNow.offset_mm],
+        ['tof_offset_saved', tofNow.offset_saved],
+        ['hall_enabled', this.hall.enabled],
+        ['hall_present', this.hall.present],
+        ['hall_synthetic', this.hall.synthetic],
+        ['hall_gpio', this.hall.gpio],
+        ['hall_pulses_per_rev_at_start', this.hall.pulses_per_rev],
+        ['hall_pulses_per_rev_at_export', hallNow.pulses_per_rev],
+        ['gear_ratio_at_start', this.hall.gear_ratio],
+        ['gear_ratio_at_export', hallNow.gear_ratio],
+        ['gear_settings_saved', hallNow.settings_saved],
+        ['hall_timeout_ms', this.hall.timeout_ms],
+        ['hall_min_interval_us', this.hall.min_interval_us],
+      );
+    }
     meta.push(
       ['note', 'timestamp_us = ESP32 esp_timer microseconds since boot (monotonic; not wall-clock time)'],
       ['note', 'x_raw/y_raw = PAW3395 Delta_X/Delta_Y int16 counts accumulated since the previous read (BLE 0003/0004; BLE 0006/0007 = raw + 32768)'],
@@ -1163,13 +1271,24 @@ const recorder = {
         ['note', 'nav_flags bit10 = this read was not added to the trajectory (PAW3395 read error or no yaw)'],
       );
     }
+    if (this.navAux) {
+      meta.push(
+        ['note', 'ride height and spur gear columns: read on the ESP32 in the same 10 ms tick as this PAW3395 sample'],
+        ['note', 'tof_distance_mm/tof_status/tof_signal_kcps/tof_sigma_mm = newest VL53L4CD measurement, raw; tof_new = 1 in the tick that read it (each measurement once), 0 = repeated'],
+        ['note', 'tof_status (ST ULD range status): 0 = valid; 1 = sigma above threshold, 2 = signal below threshold, 6 = no wrap-around check (warnings); 3, 4, 5, 7-13 = errors; 255 = no target'],
+        ['note', 'ride_height_mm = mean of the newest valid (status 0) tof_distance_mm values (window = tof_avg_window) + tof_offset_mm; empty = no valid measurement in the last 200 ms or more'],
+        ['note', 'hall_pulses = DRV5033 pulses (falling edges) since ESP32 boot; spur_rpm = 60e6 / (mean pulse interval [us] in this tick * hall_pulses_per_rev), held between pulses, falling with the time since the last pulse, 0 after hall_timeout_ms without a pulse'],
+        ['note', 'motor_rpm = spur_rpm * gear_ratio (primary reduction: spur teeth / pinion teeth)'],
+        ['note', 'aux_flags bit0 = new VL53L4CD measurement; bit1 = newest measurement valid; bit2 = VL53L4CD I2C error; bit3 = no VL53L4CD; bit4 = hall pulse in this tick; bit5 = gear stopped (timeout); bit6 = no hall input'],
+      );
+    }
     const head = [meta.map((row) => '# ' + row.join(',')).join('\n') + '\n'];
     const gapLines = this.gaps.slice(0, MAX_GAPS_IN_CSV).map((g) => '# gap,' + g.fromSeq + ',' + g.count);
     if (this.gaps.length > MAX_GAPS_IN_CSV) gapLines.push('# gap_list_truncated,' + this.gaps.length);
     if (gapLines.length) head.push(gapLines.join('\n') + '\n');
     head.push('sequence,timestamp_us,elapsed_ms,squal,x_raw,y_raw,x_processed,y_processed,packet_sequence,motion,flags' +
       (imu ? ',' + IMU_CSV_COLUMNS : '') + (nav ? ',' + NAV_CSV_COLUMNS : '') +
-      (this.navTraj ? ',' + TRAJ_CSV_COLUMNS : '') + '\n');
+      (this.navTraj ? ',' + TRAJ_CSV_COLUMNS : '') + (this.navAux ? ',' + AUX_CSV_COLUMNS : '') + '\n');
     const parts = head.concat(body);
 
     const hz = sum.acquisitionHz === null ? 'NA' : sum.acquisitionHz.toFixed(2);
@@ -1237,8 +1356,32 @@ function onNavRecord(r) {
   navRing.push(r);
   roadTraj.add(r);
   recorder.pushNav(r);
+  if (r.aux) {
+    const a = r.aux;
+    if ((a.flags & AUX_TOF_NEW) && (a.flags & AUX_TOF_VALID)) rideRecent.push({ ts: r.tsUs, dist: a.dist });
+    const keepUs = 2 * rideWindowUs();
+    while (rideRecent.length && r.tsUs - rideRecent[0].ts > keepUs) rideRecent.shift();
+  }
   lastNav = r;
   lastNavAt = performance.now();
+}
+
+// Valid VL53L4CD measurements of the recent past (ESP32 time), for the ride height zero adjustment.
+const rideRecent = [];
+// At least 1 s and 10 timing budgets.
+function rideWindowUs() {
+  return Math.max(1e6, 10 * (tofInfo ? tofInfo.timing_budget_ms : 10) * 1000);
+}
+// Mean of the valid measurements within windowUs before the newest record (not the newest measurement),
+// so that a dropout leaves nothing to average.
+function rideMean(windowUs) {
+  if (!rideRecent.length || !lastNav) return null;
+  const end = lastNav.tsUs;
+  let sum = 0, n = 0;
+  for (const m of rideRecent) {
+    if (end - m.ts <= windowUs) { sum += m.dist; n++; }
+  }
+  return n ? { mean: sum / n, n } : null;
 }
 
 function onImuGap(fromSeq, count) {
@@ -1314,9 +1457,29 @@ function onHello(hello) {
   navInfo = hello.nav || null;
   const hasImu = !!hello.imu;
   const hasTraj = !!(navInfo && navInfo.record_size >= NAV_RECORD_SIZE_TRAJ);
+  const hasAux = !!(navInfo && navInfo.record_size >= NAV_RECORD_SIZE_AUX && hello.tof && hello.hall);
+  tofInfo = hasAux ? hello.tof : null;
+  hallInfo = hasAux ? hello.hall : null;
   document.querySelectorAll('.imu-only').forEach((el) => el.classList.toggle('hidden', !hasImu));
   document.querySelectorAll('.nav-only').forEach((el) => el.classList.toggle('hidden', !navInfo));
   document.querySelectorAll('.traj-only').forEach((el) => el.classList.toggle('hidden', !hasTraj));
+  document.querySelectorAll('.aux-only').forEach((el) => el.classList.toggle('hidden', !hasAux));
+  document.querySelectorAll('.tof-only').forEach((el) => el.classList.toggle('hidden', !(tofInfo && tofInfo.enabled)));
+  document.querySelectorAll('.hall-only').forEach((el) => el.classList.toggle('hidden', !(hallInfo && hallInfo.enabled)));
+  if (hasAux) {
+    showAuxSettings(true);
+    const t = tofInfo;
+    logLine(!t.enabled ? '車高: VL53L4CD は menuconfig で無効'
+      : t.present ? '車高: ' + (t.synthetic ? 'テストデータ' : 'VL53L4CD (addr 0x' + t.address.toString(16) + ')') + '、' +
+          Math.round(1000 / t.timing_budget_ms) + ' Hz、移動平均 ' + t.avg_window + ' 点、オフセット ' +
+          fmtNum(t.offset_mm, 2, 0, true) + ' mm' + (t.offset_saved ? '' : '（未設定: ゼロ合わせしてください）')
+      : '車高: VL53L4CD が応答しません（配線・アドレスを確認してください）');
+    const h = hallInfo;
+    logLine(!h.enabled ? '回転数: ホールセンサは menuconfig で無効'
+      : h.present ? '回転数: ' + (h.synthetic ? 'テストデータ' : 'DRV5033 (GPIO' + h.gpio + ')') + '、磁石 ' + h.pulses_per_rev +
+          ' 個、一次減速比 ' + fmtNum(h.gear_ratio, 3) + (h.settings_saved ? '' : '（未設定）')
+      : '回転数: ホールセンサの入力を設定できませんでした（GPIO を確認してください）');
+  }
   if (hasTraj) {
     showScale(navInfo.counts_per_m, navInfo.scale_saved);
     logLine('軌跡: PAW3395 軸 前=' + navInfo.paw_axes[0] + ' 右=' + navInfo.paw_axes[1] + '、取付位置 前 ' +
@@ -1345,7 +1508,7 @@ function onStatus(status) {
   $('dBacklog').textContent = status.backlog + ' / ' + status.ring_lost;
   $('dSent').textContent = status.packets + ' / ' + status.send_failures;
   $('dHeap').textContent = status.free_heap + ' (' + status.min_free_heap + ') bytes';
-  $('mRssi').textContent = status.stations > 0 ? status.rssi_dbm + ' dBm' : '-';
+  $('mRssi').textContent = status.stations > 0 ? fmtNum(status.rssi_dbm, 0, 4) + ' dBm' : '-';
   $('mStations').textContent = 'ESP32 側 RSSI / 接続 ' + status.stations + ' 台';
   if (status.imu_present !== undefined) {
     const imuRate = status.imu_window_us > 0 ? status.imu_window_frames * 1e6 / status.imu_window_us : null;
@@ -1377,6 +1540,49 @@ function onStatus(status) {
       }
       showScale(status.nav_counts_per_m, status.nav_scale_saved);
     }
+  }
+  if (status.tof_measurements !== undefined && tofInfo && hallInfo) {
+    const hz = status.tof_window_us > 0 ? status.tof_window_measurements * 1e6 / status.tof_window_us : null;
+    $('dTofRate').textContent = fmtNum(hz, 1, 5) + ' Hz / ' + status.tof_max_read_us + ' us';
+    $('dTofErr').textContent = status.tof_measurements + ' / ' + status.tof_invalid + ' / ' + status.tof_read_errors;
+    $('dHall').textContent = status.hall_pulses + ' / ' + status.hall_glitches + ' / ' + status.hall_overflows;
+    let changed = false;
+    if (status.tof_offset_mm !== tofInfo.offset_mm || status.tof_avg_window !== tofInfo.avg_window ||
+        status.tof_offset_saved !== tofInfo.offset_saved) {
+      tofInfo.offset_mm = status.tof_offset_mm;
+      tofInfo.avg_window = status.tof_avg_window;
+      tofInfo.offset_saved = status.tof_offset_saved;
+      logLine('ESP32 の車高設定: オフセット ' + fmtNum(tofInfo.offset_mm, 2, 0, true) + ' mm、移動平均 ' +
+        tofInfo.avg_window + ' 点' + (tofInfo.offset_saved ? '（保存済み）' : '（未保存）'));
+      changed = true;
+    }
+    if (status.hall_pulses_per_rev !== hallInfo.pulses_per_rev || status.hall_gear_ratio !== hallInfo.gear_ratio ||
+        status.hall_settings_saved !== hallInfo.settings_saved) {
+      hallInfo.pulses_per_rev = status.hall_pulses_per_rev;
+      hallInfo.gear_ratio = status.hall_gear_ratio;
+      hallInfo.settings_saved = status.hall_settings_saved;
+      logLine('ESP32 の回転数設定: 磁石 ' + hallInfo.pulses_per_rev + ' 個、一次減速比 ' + fmtNum(hallInfo.gear_ratio, 4) +
+        (hallInfo.settings_saved ? '（保存済み）' : '（未保存）'));
+      changed = true;
+    }
+    if (changed) showAuxSettings(true);
+  }
+}
+
+// Settings of the chassis sensors on the page; the inputs are refilled only after a change on the ESP32.
+function showAuxSettings(fillInputs) {
+  if (!tofInfo || !hallInfo) return;
+  $('cRide').textContent = '測距値の ' + tofInfo.avg_window + ' 点移動平均 ＋ オフセット ' +
+    fmtNum(tofInfo.offset_mm, 2, 0, true) + ' mm' + (tofInfo.offset_saved ? '' : '（未設定）');
+  $('cRide').classList.toggle('warn-text', !tofInfo.offset_saved);
+  $('cGear').textContent = '磁石 ' + hallInfo.pulses_per_rev + ' 個 / 一次減速比 ' + fmtNum(hallInfo.gear_ratio, 4) +
+    (hallInfo.settings_saved ? '' : '（未設定）');
+  $('cGear').classList.toggle('warn-text', !hallInfo.settings_saved);
+  if (fillInputs) {
+    $('inRideOffset').value = fmtNum(tofInfo.offset_mm, 2);
+    $('inRideAvg').value = String(tofInfo.avg_window);
+    $('inGearPpr').value = String(hallInfo.pulses_per_rev);
+    $('inGearRatio').value = fmtNum(hallInfo.gear_ratio, 4);
   }
 }
 
@@ -1528,10 +1734,7 @@ function niceStep(range, targetCount) {
   const m = raw / p;
   return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 5 ? 5 : 10) * p;
 }
-function fmtTick(v, step) {
-  const decimals = Math.max(0, -Math.floor(Math.log10(step) + 1e-9));
-  return Math.abs(v) < step / 1e6 ? '0' : v.toFixed(Math.min(decimals, 6));
-}
+const NUMBER_FONT = '"Consolas", "Cascadia Mono", "Yu Gothic UI", monospace';
 function fitCanvas(canvas) {
   const dpr = window.devicePixelRatio || 1;
   const w = canvas.clientWidth;
@@ -1551,7 +1754,9 @@ class TimeSeriesChart {
     this.color = color;
   }
   // source: ring with t/gap/length/idx/lowerBound; series: [{ value(i), color, label }].
-  draw({ title, unit, value, windowS, zeroLine, format, source = ring, series = null, tEnd = null }) {
+  // decimals: fixed number of decimals of the axis labels (the grid step is never finer);
+  // format: fixed-width text of the newest values.  Non-finite values are drawn as gaps.
+  draw({ title, unit, value, windowS, zeroLine, format, decimals = 0, source = ring, series = null, tEnd = null }) {
     const lines = series || [{ value, color: this.color, label: '' }];
     const { ctx, w, h } = fitCanvas(this.canvas);
     const L = 64, R = 12, T = 24, B = 22;
@@ -1578,24 +1783,26 @@ class TimeSeriesChart {
     }
     if (!Number.isFinite(lo)) { lo = -1; hi = 1; }
     if (zeroLine) { lo = Math.min(lo, 0); hi = Math.max(hi, 0); }
-    if (hi - lo < 1e-12) { const pad = Math.abs(hi) * 0.1 || 1; lo -= pad; hi += pad; }
+    const minStep = Math.pow(10, -decimals);
+    if (hi - lo < minStep * 2) { const mid = (hi + lo) / 2; lo = mid - minStep; hi = mid + minStep; }
     const span = hi - lo;
     lo -= span * 0.08;
     hi += span * 0.08;
     const yOf = (v) => T + ph - (v - lo) / (hi - lo) * ph;
     const xOf = (t) => L + (t - tStart) / windowUs * pw;
 
-    ctx.font = '11px "Yu Gothic UI", "Segoe UI", sans-serif';
+    ctx.font = '11px ' + NUMBER_FONT;
     ctx.lineWidth = 1;
-    const ys = niceStep(hi - lo, 5);
+    const ys = Math.max(niceStep(hi - lo, 5), minStep);
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
-    for (let v = Math.ceil(lo / ys) * ys; v <= hi; v += ys) {
+    for (let m = Math.ceil(lo / ys - 1e-9); m * ys <= hi + 1e-9 * ys; m++) {
+      const v = m * ys;
       const y = Math.round(yOf(v)) + 0.5;
       ctx.strokeStyle = '#262c35';
       ctx.beginPath(); ctx.moveTo(L, y); ctx.lineTo(L + pw, y); ctx.stroke();
       ctx.fillStyle = '#8b949e';
-      ctx.fillText(fmtTick(v, ys), L - 6, y);
+      ctx.fillText(fmtNum(v, decimals), L - 6, y);
     }
     const ts = windowS <= 1 ? 0.2 : windowS <= 5 ? 1 : windowS <= 10 ? 2 : 5;
     ctx.textAlign = 'center';
@@ -1605,7 +1812,7 @@ class TimeSeriesChart {
       ctx.strokeStyle = '#262c35';
       ctx.beginPath(); ctx.moveTo(x, T); ctx.lineTo(x, T + ph); ctx.stroke();
       ctx.fillStyle = '#8b949e';
-      ctx.fillText(s === 0 ? '0 s' : '-' + (+s.toFixed(1)) + ' s', x, T + ph + 4);
+      ctx.fillText(s === 0 ? '0 s' : '-' + fmtNum(s, windowS <= 1 ? 1 : 0) + ' s', x, T + ph + 4);
     }
     if (zeroLine && lo < 0 && hi > 0) {
       const y = Math.round(yOf(0)) + 0.5;
@@ -1630,10 +1837,12 @@ class TimeSeriesChart {
         for (let j = k; j < stop; j++) {
           const i = source.idx(j);
           const v = line.value(i);
+          if (!Number.isFinite(v)) { gap = true; continue; }
           if (v < bmin) bmin = v;
           if (v > bmax) bmax = v;
           if (source.gap[i]) gap = true;
         }
+        if (!Number.isFinite(bmin)) { penDown = false; continue; }
         const x = xOf(source.t[source.idx(k)]);
         if (gap || !penDown) { ctx.moveTo(x, yOf(bmin)); penDown = true; } else { ctx.lineTo(x, yOf(bmin)); }
         if (bmax !== bmin) ctx.lineTo(x, yOf(bmax));
@@ -1649,6 +1858,7 @@ class TimeSeriesChart {
     ctx.fillText(title + (unit ? '  [' + unit + ']' : ''), L, 4);
     if (source.length) {
       ctx.textAlign = 'right';
+      ctx.font = '12px ' + NUMBER_FONT;
       const latest = source.idx(source.length - 1);
       let x = L + pw;
       for (let m = lines.length - 1; m >= 0; m--) {
@@ -1683,11 +1893,12 @@ class TrajectoryView {
       pts.push(trajPoint(mode, traj.sx[i], traj.sy[i], traj.sxdt[i], traj.sydt[i], traj.sdt[i]));
     }
     pts.push(current);
+    const f = mode === 'raw' ? (v) => fmtNum(v, 0, 9, true) : (v) => fmtNum(v, 3, 11, true);
     this.render({
       paths: [{ pts, gaps: null, color: '#58a6ff' }],
       current, heading: null, sensor: null, unit,
       legend: '↑ +X 前後   → +Y 左右   原点 ＋',
-      readout: 'X ' + fmtAuto(current[0]) + '  Y ' + fmtAuto(current[1]) + ' ' + unit,
+      readout: 'X ' + f(current[0]) + '  Y ' + f(current[1]) + ' ' + unit,
     });
   }
   // Road-frame trajectory computed on the ESP32: body centre and PAW3395, in mm.
@@ -1717,7 +1928,8 @@ class TrajectoryView {
       current, heading: last ? last.yaw : null, sensor: last ? [last.sx, last.sy] : null, unit: 'mm',
       legend: '↑ +X 前（リセット時）  → +Y 右   ● 車体中心  ● PAW3395',
       readout: last
-        ? '中心 X ' + last.cx.toFixed(1) + '  Y ' + last.cy.toFixed(1) + ' mm / 距離 ' + (last.dist / 1000).toFixed(3) + ' m'
+        ? '中心 X ' + fmtNum(last.cx, 1, 9, true) + '  Y ' + fmtNum(last.cy, 1, 9, true) + ' mm / 距離 ' +
+          fmtNum(last.dist / 1000, 3, 8) + ' m'
         : 'データなし',
     });
   }
@@ -1799,8 +2011,10 @@ class TrajectoryView {
     ctx.textBaseline = 'top';
     ctx.fillText(legend, 6, 6);
     ctx.textBaseline = 'bottom';
-    ctx.fillText('グリッド ' + fmtAuto(step) + ' ' + unit + (this.fit ? '（自動）' : ''), 6, h - 6);
+    // The grid line sits above the readout so that the two never overlap in a narrow view.
+    ctx.fillText('グリッド ' + fmtAuto(step) + ' ' + unit + (this.fit ? '（自動）' : ''), 6, h - 22);
     ctx.textAlign = 'right';
+    ctx.font = '11px ' + NUMBER_FONT;
     ctx.fillText(readout, w - 6, h - 6);
   }
 }
@@ -1822,6 +2036,8 @@ const charts = {
   gyr: new TimeSeriesChart($('cvGyr'), '#58a6ff'),
   yaw: new TimeSeriesChart($('cvYaw'), '#f0883e'),
   tilt: new TimeSeriesChart($('cvTilt'), '#58a6ff'),
+  ride: new TimeSeriesChart($('cvRide'), '#f0883e'),
+  rpm: new TimeSeriesChart($('cvRpm'), '#58a6ff'),
 };
 const AXIS_COLORS = ['#ff7b72', '#3fb950', '#58a6ff'];
 const trajView = new TrajectoryView($('cvXY'));
@@ -1842,6 +2058,7 @@ function clearDisplay() {
   stats.reset();
   sampleTimes.length = 0;
   imuTimes.length = 0;
+  rideRecent.length = 0;
   lastSample = null;
   lastImu = null;
   lastNav = null;
@@ -1856,7 +2073,9 @@ function unitLabels() {
 function drawCharts() {
   const units = unitLabels();
   const raw = ui.mode === 'raw';
-  const intFormat = (v) => String(v);
+  const rawFormat = (v) => fmtNum(v, 0, 6, true);
+  const xPhys = physDigits(scaling.xSlope, scaling.xIntercept);
+  const yPhys = physDigits(scaling.ySlope, scaling.yIntercept);
   // With an IMU, all charts share the newest time of either sensor so that they line up.
   let tEnd = null;
   if (imuConv.info) {
@@ -1866,14 +2085,17 @@ function drawCharts() {
   }
   charts.x.draw({
     title: 'X（前後） 0006 ' + (raw ? '生データ' : '物理量'), unit: units.xy, windowS: ui.windowS, zeroLine: true, tEnd,
-    value: raw ? (i) => ring.x[i] : (i) => toPhysX(ring.x[i]), format: raw ? intFormat : fmtPhys,
+    value: raw ? (i) => ring.x[i] : (i) => toPhysX(ring.x[i]),
+    format: raw ? rawFormat : physFormatter(scaling.xSlope, scaling.xIntercept), decimals: raw ? 0 : xPhys.decimals,
   });
   charts.y.draw({
     title: 'Y（左右） 0007 ' + (raw ? '生データ' : '物理量'), unit: units.xy, windowS: ui.windowS, zeroLine: true, tEnd,
-    value: raw ? (i) => ring.y[i] : (i) => toPhysY(ring.y[i]), format: raw ? intFormat : fmtPhys,
+    value: raw ? (i) => ring.y[i] : (i) => toPhysY(ring.y[i]),
+    format: raw ? rawFormat : physFormatter(scaling.ySlope, scaling.yIntercept), decimals: raw ? 0 : yPhys.decimals,
   });
   charts.q.draw({
-    title: 'SQUAL 0005', unit: '', windowS: ui.windowS, zeroLine: false, tEnd, value: (i) => ring.q[i], format: intFormat,
+    title: 'SQUAL 0005', unit: '', windowS: ui.windowS, zeroLine: false, tEnd, value: (i) => ring.q[i],
+    format: (v) => fmtNum(v, 0, 3), decimals: 0,
   });
   if (imuConv.info) {
     const axisSeries = (offset) => ['X', 'Y', 'Z'].map((label, k) => ({
@@ -1881,18 +2103,18 @@ function drawCharts() {
     }));
     charts.acc.draw({
       title: '加速度（車体座標 X前 Y右 Z下）', unit: 'g', windowS: ui.windowS, zeroLine: true, tEnd,
-      source: imuRing, series: axisSeries(0), format: (v) => fmtFixed(v, 3),
+      source: imuRing, series: axisSeries(0), format: (v) => fmtNum(v, 3, 7, true), decimals: 2,
     });
     charts.gyr.draw({
       title: '角速度（Z = ヨー、右旋回が正）', unit: '°/s', windowS: ui.windowS, zeroLine: true, tEnd,
-      source: imuRing, series: axisSeries(3), format: (v) => fmtFixed(v, 1),
+      source: imuRing, series: axisSeries(3), format: (v) => fmtNum(v, 1, 7, true), decimals: 1,
     });
   }
   if (navInfo) {
     charts.yaw.draw({
       title: 'ヨー角（リセットからの累積、右旋回が正）', unit: '°', windowS: ui.windowS, zeroLine: true, tEnd,
       source: navRing, series: [{ label: 'ヨー', color: '#f0883e', value: (i) => navRing.v[0][i] }],
-      format: (v) => fmtFixed(v, 2),
+      format: (v) => fmtNum(v, 2, 9, true), decimals: 1,
     });
     charts.tilt.draw({
       title: 'ロール・ピッチ（参考値：旋回・加減速中は不正確）', unit: '°', windowS: ui.windowS, zeroLine: true, tEnd,
@@ -1901,7 +2123,29 @@ function drawCharts() {
         { label: 'ロール', color: AXIS_COLORS[0], value: (i) => navRing.v[2][i] },
         { label: 'ピッチ', color: AXIS_COLORS[1], value: (i) => navRing.v[3][i] },
       ],
-      format: (v) => fmtFixed(v, 2),
+      format: (v) => fmtNum(v, 2, 7, true), decimals: 1,
+    });
+  }
+  if (tofInfo && tofInfo.enabled) {
+    charts.ride.draw({
+      title: '車高（VL53L4CD：移動平均 ＋ オフセット）', unit: 'mm', windowS: ui.windowS, zeroLine: false, tEnd,
+      source: navRing,
+      series: [
+        { label: '1 回値', color: '#6e7681', value: (i) => navRing.v[5][i] },
+        { label: '車高', color: '#f0883e', value: (i) => navRing.v[4][i] },
+      ],
+      format: (v) => fmtNum(v, 1, 7), decimals: 1,
+    });
+  }
+  if (hallInfo && hallInfo.enabled) {
+    charts.rpm.draw({
+      title: '回転数（DRV5033：スパー、モーター = スパー × 一次減速比）', unit: 'rpm', windowS: ui.windowS, zeroLine: true, tEnd,
+      source: navRing,
+      series: [
+        { label: 'スパー', color: '#3fb950', value: (i) => navRing.v[6][i] },
+        { label: 'モーター', color: '#58a6ff', value: (i) => navRing.v[7][i] },
+      ],
+      format: (v) => fmtNum(v, 0, 6), decimals: 0,
     });
   }
 }
@@ -1924,24 +2168,26 @@ function statCells(prefix, r, slope, intercept) {
   const tf = (v) => (phys ? v * slope + intercept : v);
   let min = r.min, max = r.max;
   if (phys && slope < 0) [min, max] = [max, min];
-  const f = phys ? fmtPhys : (v) => fmtFixed(v, 0);
+  const decimals = phys ? physDigits(slope, intercept).decimals : 0;
+  const f = (v) => fmtNum(v, decimals);
+  const fm = phys ? f : (v) => fmtNum(v, 2);
   $(prefix + 'max').textContent = r.n ? f(tf(max)) : '-';
   $(prefix + 'min').textContent = r.n ? f(tf(min)) : '-';
-  $(prefix + 'mean').textContent = r.n ? (phys ? fmtPhys(tf(r.mean)) : fmtFixed(r.mean, 2)) : '-';
-  $(prefix + 'std').textContent = r.n ? (phys ? fmtPhys(r.std * Math.abs(slope)) : fmtFixed(r.std, 2)) : '-';
+  $(prefix + 'mean').textContent = r.n ? fm(tf(r.mean)) : '-';
+  $(prefix + 'std').textContent = r.n ? (phys ? fmtNum(r.std * Math.abs(slope), decimals + 1) : fmtNum(r.std, 2)) : '-';
 }
 
 function updateDom() {
   const hz = measuredHz();
   const rxHz = receivedHz();
   const nominal = tracker.periodUs ? 1e6 / tracker.periodUs : null;
-  $('mHz').textContent = hz === null ? '-' : hz.toFixed(1) + ' Hz';
+  $('mHz').textContent = hz === null ? '-' : fmtNum(hz, 1, 5) + ' Hz';
   $('mHz').parentElement.classList.toggle('alert', hz !== null && nominal !== null && hz < nominal * 0.95);
-  $('mHzNote').textContent = (nominal === null ? '' : '目標 ' + nominal.toFixed(1) + ' Hz / ') +
-    '受信 ' + (rxHz === null ? '-' : rxHz.toFixed(1)) + ' Hz';
+  $('mHzNote').textContent = (nominal === null ? '' : '目標 ' + fmtNum(nominal, 1, 5) + ' Hz / ') +
+    '受信 ' + fmtNum(rxHz, 1, 5) + ' Hz';
   $('mReceived').textContent = tracker.received.toLocaleString();
   const pr = packetRate();
-  $('mPackets').textContent = 'パケット ' + tracker.packets.toLocaleString() + (pr === null ? '' : '（' + pr.toFixed(1) + '/s）');
+  $('mPackets').textContent = 'パケット ' + tracker.packets.toLocaleString() + (pr === null ? '' : '（' + fmtNum(pr, 1, 4) + '/s）');
   $('mLost').textContent = tracker.lost.toLocaleString();
   $('mLost').parentElement.classList.toggle('alert', tracker.lost > 0);
   $('mLostPackets').textContent = '欠落パケット ' + tracker.lostPackets + ' / 重複 ' + tracker.duplicates;
@@ -1951,9 +2197,9 @@ function updateDom() {
   $('mYUnit').textContent = units.xy;
   const s = lastSample;
   if (s) {
-    $('mSqual').textContent = s.squal;
-    $('mX').textContent = ui.mode === 'raw' ? s.x : fmtPhys(toPhysX(s.x));
-    $('mY').textContent = ui.mode === 'raw' ? s.y : fmtPhys(toPhysY(s.y));
+    $('mSqual').textContent = fmtNum(s.squal, 0, 3);
+    $('mX').textContent = ui.mode === 'raw' ? fmtNum(s.x, 0, 6, true) : physFormatter(scaling.xSlope, scaling.xIntercept)(toPhysX(s.x));
+    $('mY').textContent = ui.mode === 'raw' ? fmtNum(s.y, 0, 6, true) : physFormatter(scaling.ySlope, scaling.yIntercept)(toPhysY(s.y));
   } else {
     $('mSqual').textContent = $('mX').textContent = $('mY').textContent = '-';
   }
@@ -1974,19 +2220,21 @@ function updateDom() {
   }
   if (imuConv.info) updateImuDom();
   if (navInfo) updateNavDom();
+  if (tofInfo && hallInfo) updateAuxDom();
 
   const phys = ui.mode === 'phys';
   statCells('sX', stats.x, phys ? scaling.xSlope : null, scaling.xIntercept);
   statCells('sY', stats.y, phys ? scaling.ySlope : null, scaling.yIntercept);
   statCells('sS', stats.q, null, 0);
   const mag = phys ? stats.magPhys : stats.magRaw;
+  const magDecimals = phys ? physDigits(Math.hypot(scaling.xSlope, scaling.ySlope), 0).decimals : 2;
   $('sMag').textContent = mag.n
-    ? '平均 ' + (phys ? fmtPhys(mag.mean) : fmtFixed(mag.mean, 2)) + ' / 最大 ' + (phys ? fmtPhys(mag.max) : fmtFixed(mag.max, 0)) + ' ' + units.xy
+    ? '平均 ' + fmtNum(mag.mean, magDecimals) + ' / 最大 ' + fmtNum(mag.max, phys ? magDecimals : 0) + ' ' + units.xy
     : '-';
   $('sCount').textContent = stats.x.n.toLocaleString();
   const span = stats.firstTs !== null ? (stats.lastTs - stats.firstTs) / 1e6 : 0;
   const statsHz = stats.acquisitionHz();
-  $('sHz').textContent = statsHz === null ? '-' : statsHz.toFixed(2) + ' Hz（' + fmtDuration(span) + '）';
+  $('sHz').textContent = statsHz === null ? '-' : fmtNum(statsHz, 2) + ' Hz（' + fmtDuration(span) + '）';
   $('sLost').textContent = stats.lost.toLocaleString();
   $('statsSince').textContent = stats.since ? stats.since.toLocaleTimeString() + ' から' : '';
   updateRecordingMetric();
@@ -2010,14 +2258,14 @@ function updateNavDom() {
   const r = lastNav;
   const fresh = r && performance.now() - lastNavAt <= 2000;
   if (r && r.traj) {
-    $('mPos').textContent = r.traj.cx.toFixed(0) + ' / ' + r.traj.cy.toFixed(0);
-    $('mPosNote').textContent = 'mm（車体中心）/ 距離 ' + (r.traj.dist / 1000).toFixed(2) + ' m' +
+    $('mPos').textContent = fmtNum(r.traj.cx, 0, 6, true) + ' / ' + fmtNum(r.traj.cy, 0, 6, true);
+    $('mPosNote').textContent = 'mm（車体中心）/ 距離 ' + fmtNum(r.traj.dist / 1000, 2, 6) + ' m' +
       (r.flags & NAV_FLAG_TRAJ_SKIPPED ? ' / 積算停止中' : '');
     $('mPos').parentElement.classList.toggle('alert', !!(r.flags & NAV_FLAG_TRAJ_SKIPPED) || !navInfo.scale_saved);
   }
-  $('mYaw').textContent = r ? wrapDeg(r.yaw).toFixed(1) + '°' : '-';
+  $('mYaw').textContent = r ? fmtNum(wrapDeg(r.yaw), 1, 6, true) + '°' : '-';
   $('mYawNote').textContent = r
-    ? '累積 ' + r.yaw.toFixed(1) + '° / ' + r.rate.toFixed(1) + ' °/s'
+    ? '累積 ' + fmtNum(r.yaw, 1, 7, true) + '° / ' + fmtNum(r.rate, 1, 7, true) + ' °/s'
     : '右旋回が正、リセットで 0°';
   $('mCal').textContent = !r ? '-'
     : r.flags & NAV_FLAG_NO_IMU ? 'IMU なし'
@@ -2025,7 +2273,7 @@ function updateNavDom() {
     : r.flags & NAV_FLAG_STATIONARY ? '停止中・補正' : '測定済';
   $('mCal').parentElement.classList.toggle('alert', !!r && !!(r.flags & (NAV_FLAG_UNCALIBRATED | NAV_FLAG_NO_IMU)));
   $('mCalNote').textContent = r
-    ? 'バイアス Z ' + r.biasZ.toFixed(3) + ' °/s / 欠落 ' + r.gaps + (r.flags & NAV_FLAG_STILL ? ' / 静止条件 OK' : '')
+    ? 'バイアス Z ' + fmtNum(r.biasZ, 3, 6, true) + ' °/s / 欠落 ' + r.gaps + (r.flags & NAV_FLAG_STILL ? ' / 静止条件 OK' : '')
     : 'ジャイロのゼロ点';
 
   const chip = $('chipYaw');
@@ -2049,14 +2297,14 @@ function updateNavDom() {
 function updateImuDom() {
   const hz = imuHz();
   const odr = imuConv.info.odr_hz;
-  $('mImuHz').textContent = hz === null ? '-' : hz.toFixed(1) + ' Hz';
+  $('mImuHz').textContent = hz === null ? '-' : fmtNum(hz, 1, 5) + ' Hz';
   $('mImuHz').parentElement.classList.toggle('alert', hz !== null && hz < odr * 0.95);
   $('mImuNote').textContent = '目標 ' + odr + ' Hz / 欠落 ' + (imuTracker.lost + imuTracker.sensorLost) +
     '（受信 ' + imuTracker.lost + '、センサ ' + imuTracker.sensorLost + '）';
   const f = lastImu;
-  const fmtVec = (v, d) => v.map((x) => fmtFixed(x, d)).join(' / ');
-  $('mAcc').textContent = f ? fmtVec(f.accG, 3) : '-';
-  $('mGyr').textContent = f ? fmtVec(f.gyrDps, 1) : '-';
+  const fmtVec = (v, d, w) => v.map((x) => fmtNum(x, d, w, true)).join(' ');
+  $('mAcc').textContent = f ? fmtVec(f.accG, 3, 7) : '-';
+  $('mGyr').textContent = f ? fmtVec(f.gyrDps, 1, 7) : '-';
 
   const chip = $('chipImu');
   if (!imuConv.present) {
@@ -2075,6 +2323,64 @@ function updateImuDom() {
     chip.textContent = 'IMU: 稼働中';
     chip.className = 'chip imu-only ok';
   }
+}
+// Ride height (VL53L4CD) and spur gear speed (DRV5033) from the newest record.
+function updateAuxDom() {
+  const r = lastNav;
+  const a = r && performance.now() - lastNavAt <= 2000 ? r.aux : null;
+  if (tofInfo.enabled) {
+    const valid = a && (a.flags & AUX_TOF_VALID);
+    $('mRide').textContent = a ? fmtNum(a.height, 1, 6) : '-';
+    $('mRideNote').textContent = a && !(a.flags & AUX_TOF_ABSENT)
+      ? 'mm / 測距 ' + fmtNum(a.dist, 0, 4) + ' mm・状態 ' + fmtNum(a.status, 0, 3)
+      : 'mm（移動平均 ＋ オフセット）';
+    $('mRide').parentElement.classList.toggle('alert', !!a && !Number.isFinite(a.height));
+    const chip = $('chipTof');
+    if (!tofInfo.present) {
+      chip.textContent = '車高: 未検出';
+      chip.className = 'chip tof-only bad';
+    } else if (!a) {
+      chip.textContent = '車高: データなし';
+      chip.className = 'chip tof-only';
+    } else if (a.flags & AUX_TOF_ERROR) {
+      chip.textContent = '車高: 読出しエラー';
+      chip.className = 'chip tof-only bad';
+    } else if (!valid) {
+      chip.textContent = '車高: 測定無効（状態 ' + a.status + '）';
+      chip.className = 'chip tof-only warn';
+    } else {
+      chip.textContent = tofInfo.synthetic ? '車高: テストデータ' : '車高: 稼働中';
+      chip.className = 'chip tof-only ' + (tofInfo.synthetic ? 'warn' : 'ok');
+    }
+  }
+  if (hallInfo.enabled) {
+    const present = a && !(a.flags & AUX_HALL_ABSENT);
+    $('mSpur').textContent = present ? fmtNum(a.spur, 0, 6) : '-';
+    $('mSpurNote').textContent = present
+      ? 'rpm / パルス ' + a.pulses + ' / 磁石 ' + hallInfo.pulses_per_rev + ' 個'
+      : 'rpm';
+    $('mMotor').textContent = present ? fmtNum(a.motor, 0, 6) : '-';
+    $('mMotorNote').textContent = 'rpm / 一次減速比 ' + fmtNum(hallInfo.gear_ratio, 3) + (hallInfo.settings_saved ? '' : ' 未設定');
+    $('mMotor').parentElement.classList.toggle('alert', !hallInfo.settings_saved);
+    const chip = $('chipHall');
+    if (!hallInfo.present) {
+      chip.textContent = '回転: 入力なし';
+      chip.className = 'chip hall-only bad';
+    } else if (!present) {
+      chip.textContent = '回転: データなし';
+      chip.className = 'chip hall-only';
+    } else if (a.flags & AUX_HALL_STOPPED) {
+      chip.textContent = '回転: 停止';
+      chip.className = 'chip hall-only';
+    } else {
+      chip.textContent = hallInfo.synthetic ? '回転: テストデータ' : '回転: 回転中';
+      chip.className = 'chip hall-only ' + (hallInfo.synthetic ? 'warn' : 'ok');
+    }
+  }
+  const m = rideMean(rideWindowUs());
+  $('cRideMean').textContent = m
+    ? fmtNum(m.mean, 2) + ' mm（' + m.n + ' 点 / ' + fmtNum(rideWindowUs() / 1e6, 1) + ' 秒）'
+    : '-';
 }
 function frame(now) {
   requestAnimationFrame(frame);
@@ -2114,6 +2420,7 @@ function updateButtons() {
   $('btnStop').disabled = !recording;
   $('btnExport').disabled = recorder.state !== 'stopped' || recorder.count === 0;
   $('btnYawReset').disabled = link.state !== 'open';
+  for (const id of ['btnRideZero', 'btnRideSet', 'btnGearSet']) $(id).disabled = link.state !== 'open';
   $('chipRec').classList.toggle('hidden', !recording);
 }
 
@@ -2203,6 +2510,83 @@ function sendScale(countsPerM, how) {
   link.send({ cmd: 'set_scale', counts_per_m: Number(countsPerM.toFixed(3)) });
   logLine('換算係数の保存を要求しました: ' + countsPerM.toFixed(1) + ' counts/m（' + how + '）。次の読み取りから有効');
 }
+
+// Ride height: zero adjustment with the measured ride height, or offset and window entered directly.
+const numberIn = (id) => {
+  const text = $(id).value.trim();
+  return text === '' ? NaN : Number(text);
+};
+$('btnRideZero').onclick = () => {
+  const actual = numberIn('inRideActual');
+  const windowUs = rideWindowUs();
+  const m = performance.now() - lastNavAt <= 1000 ? rideMean(windowUs) : null;
+  const expected = windowUs / ((tofInfo ? tofInfo.timing_budget_ms : 10) * 1000);
+  const needed = Math.min(10, Math.max(5, Math.round(0.8 * expected)));
+  if (!Number.isFinite(actual)) {
+    logLine('車高ゼロ合わせ: 実際の車高 [mm] を入力してください');
+    return;
+  }
+  if (!m || m.n < needed) {
+    logLine('車高ゼロ合わせ: 直近 ' + fmtNum(windowUs / 1e6, 1) + ' 秒の有効な測距値が足りません（' + (m ? m.n : 0) + ' 点、' +
+      needed + ' 点以上必要）。センサと路面を確認してください');
+    return;
+  }
+  sendRide(actual - m.mean, null, '実車高 ' + fmtNum(actual, 2) + ' mm − 測距平均 ' + fmtNum(m.mean, 2) + ' mm（' + m.n + ' 点）');
+};
+$('btnRideSet').onclick = () => {
+  const offset = numberIn('inRideOffset');
+  const avg = numberIn('inRideAvg');
+  sendRide(offset, avg, '直接入力');
+};
+function sendRide(offset, avg, how) {
+  const command = { cmd: 'set_ride' };
+  if (offset !== null) {
+    if (!(offset >= -1000 && offset <= 1000)) {
+      logLine('車高オフセットが範囲外です（-1000〜1000 mm）: ' + offset);
+      return;
+    }
+    command.offset_mm = Number(offset.toFixed(3));
+  }
+  if (avg !== null) {
+    if (!(Number.isInteger(avg) && avg >= 1 && avg <= 64)) {
+      logLine('移動平均の点数は 1〜64 の整数です: ' + $('inRideAvg').value);
+      return;
+    }
+    command.avg = avg;
+  }
+  const text = (command.offset_mm !== undefined ? 'オフセット ' + fmtNum(command.offset_mm, 2, 0, true) + ' mm' : '') +
+    (command.avg !== undefined ? '、移動平均 ' + command.avg + ' 点' : '');
+  if (!confirm('車高の設定を ' + text + '（' + how + '）にして ESP32 に保存しますか？')) return;
+  link.send(command);
+  logLine('車高設定の保存を要求しました: ' + text + '（' + how + '）');
+}
+
+// Spur gear: magnets and primary reduction ratio (optionally from the tooth counts).
+$('btnGearCalc').onclick = () => {
+  const spur = numberIn('inSpurTeeth');
+  const pinion = numberIn('inPinionTeeth');
+  if (!(spur > 0 && pinion > 0)) {
+    logLine('一次減速比: スパーとピニオンの歯数を入力してください');
+    return;
+  }
+  $('inGearRatio').value = fmtNum(spur / pinion, 4);
+  logLine('一次減速比 = ' + spur + ' ÷ ' + pinion + ' = ' + fmtNum(spur / pinion, 4) + '（「保存」で ESP32 に保存）');
+};
+$('btnGearSet').onclick = () => {
+  const ppr = numberIn('inGearPpr');
+  const ratio = numberIn('inGearRatio');
+  if (!(Number.isInteger(ppr) && ppr >= 1 && ppr <= 64)) {
+    logLine('磁石の数は 1〜64 の整数です: ' + $('inGearPpr').value);
+    return;
+  }
+  if (!(ratio >= 0.1 && ratio <= 100)) {
+    logLine('一次減速比が範囲外です（0.1〜100）: ' + $('inGearRatio').value);
+    return;
+  }
+  if (!confirm('磁石 ' + ppr + ' 個、一次減速比 ' + fmtNum(ratio, 4) + ' を ESP32 に保存しますか？')) return;
+  link.send({ cmd: 'set_gear', ppr, ratio: Number(ratio.toFixed(6)) });
+  logLine('回転数設定の保存を要求しました: 磁石 ' + ppr + ' 個、一次減速比 ' + fmtNum(ratio, 4));
+};
 window.addEventListener('beforeunload', (event) => {
   if (recorder.state === 'recording' || (recorder.state === 'stopped' && !recorder.exported)) {
     event.preventDefault();

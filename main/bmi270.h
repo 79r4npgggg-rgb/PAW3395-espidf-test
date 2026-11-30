@@ -49,6 +49,8 @@ typedef struct {
     bmi270_odr_t odr;   /* same ODR for accelerometer and gyroscope */
     bmi270_acc_range_t acc_range;
     bmi270_gyr_range_t gyr_range;
+    /* Existing bus to use (shared with other devices); NULL: create one on sda_gpio/scl_gpio. */
+    i2c_master_bus_handle_t bus;
 } bmi270_config_t;
 
 typedef struct {
@@ -56,6 +58,7 @@ typedef struct {
     i2c_master_dev_handle_t dev;
     bmi270_config_t config;
     uint8_t chip_id;
+    bool owns_bus;      /* the bus was created by bmi270_init */
 } bmi270_t;
 
 /* One FIFO frame in the BMI270 sensor frame, raw LSB. */
@@ -77,7 +80,7 @@ typedef struct {
     bool parse_error;       /* unexpected header; the rest of the burst was discarded */
 } bmi270_fifo_info_t;
 
-/** Create the I2C bus, reset the BMI270, upload its config file and start the FIFO. */
+/** Reset the BMI270 (creating the I2C bus unless config->bus is given), upload its config file and start the FIFO. */
 esp_err_t bmi270_init(bmi270_t *imu, const bmi270_config_t *config);
 
 /** FIFO fill level in bytes (FIFO_LENGTH_0/1). */

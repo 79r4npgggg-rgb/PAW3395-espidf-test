@@ -1,5 +1,6 @@
 #include "nav_logger.h"
 
+#include <math.h>
 #include <string.h>
 
 #include "esp_heap_caps.h"
@@ -8,6 +9,9 @@
 #include "nvs.h"
 
 #define MIN_RING_SAMPLES 256U
+/* Internal RAM left free when the ring is allocated: the PAW3395 ring (allocated later),
+ * Wi-Fi, the HTTP server and the task stacks.  The ring is shortened rather than starving them. */
+#define HEAP_RESERVE_BYTES (100U * 1024U)
 #define NVS_NAMESPACE "paw3395_nav"
 #define NVS_KEY_SCALE "cnt_per_m"
 
@@ -44,7 +48,11 @@ esp_err_t nav_logger_init(const nav_logger_config_t *config)
     while (size < config->ring_samples && size < (1U << 16)) {
         size <<= 1;
     }
-    /* Prefer a shorter resume history over failing when internal RAM is short. */
+    /* Prefer a shorter resume history over failing or starving Wi-Fi when internal RAM is short. */
+    const size_t free_bytes = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    while (size > MIN_RING_SAMPLES && size * sizeof(nav_sample_t) + HEAP_RESERVE_BYTES > free_bytes) {
+        size >>= 1;
+    }
     while ((s_ring = heap_caps_calloc(size, sizeof(nav_sample_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)) == NULL &&
            size > MIN_RING_SAMPLES) {
         size >>= 1;
@@ -53,8 +61,8 @@ esp_err_t nav_logger_init(const nav_logger_config_t *config)
         return ESP_ERR_NO_MEM;
     }
     if (size < config->ring_samples) {
-        ESP_LOGW(TAG, "only %u yaw records fit in RAM (requested %u)", (unsigned int)size,
-                 (unsigned int)config->ring_samples);
+        ESP_LOGW(TAG, "only %u yaw records fit in RAM (requested %u; %u bytes free)", (unsigned int)size,
+                 (unsigned int)config->ring_samples, (unsigned int)free_bytes);
     }
     s_ring_size = size;
     s_ring_mask = size - 1;
@@ -144,7 +152,8 @@ void nav_logger_request_reset(void)
     portEXIT_CRITICAL(&s_lock);
 }
 
-void nav_logger_update(const motion_sample_t *sample, const imu_frame_t *frames, size_t count)
+void nav_logger_update(const motion_sample_t *sample, const imu_frame_t *frames, size_t count,
+                       const nav_aux_t *aux)
 {
     if (s_ring == NULL || sample == NULL) {
         return;
@@ -215,6 +224,7 @@ void nav_logger_update(const motion_sample_t *sample, const imu_frame_t *frames,
         .center_x_mm = (float)traj.center_x_mm,
         .center_y_mm = (float)traj.center_y_mm,
         .distance_mm = (float)traj.distance_mm,
+        .aux = aux != NULL ? *aux : (nav_aux_t){.tof_status = 255, .ride_height_mm = NAN},
     };
 
     portENTER_CRITICAL(&s_lock);

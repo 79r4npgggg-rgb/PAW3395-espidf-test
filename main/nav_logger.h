@@ -19,6 +19,22 @@
 #define NAV_MAX_COUNTS_PER_M 10000000.0f
 
 /*
+ * Chassis sensors read in the same tick, stored with the record unchanged:
+ * ride height (VL53L4CD, ride_height.h) and spur gear speed (DRV5033, spur_speed.h).
+ */
+typedef struct {
+    uint16_t tof_distance_mm; /* newest VL53L4CD measurement, raw */
+    uint8_t tof_status;       /* its range status (0 = valid, 255 = none) */
+    uint8_t flags;            /* RIDE_FLAG_* (bits 0-3) | SPUR_FLAG_* (bits 4-6) */
+    uint16_t tof_signal_kcps;
+    uint16_t tof_sigma_q2;    /* 1/4 mm */
+    float ride_height_mm;     /* moving average + offset; NaN without a recent valid measurement */
+    uint32_t hall_pulses;     /* since boot */
+    float spur_rpm;
+    float motor_rpm;          /* spur rpm * primary reduction ratio */
+} nav_aux_t;
+
+/*
  * Navigation results computed on the ESP32, one record per PAW3395 sample
  * (same sequence number), so that transport losses never corrupt them.  The
  * raw PAW3395 samples and IMU frames are kept unchanged in their own rings.
@@ -44,6 +60,7 @@ typedef struct {
     float center_x_mm;        /* body centre position, road frame */
     float center_y_mm;
     float distance_mm;        /* PAW3395 path length since the last reset */
+    nav_aux_t aux;            /* ride height and spur gear speed of this tick */
 } nav_sample_t;
 
 typedef struct {
@@ -78,8 +95,9 @@ void nav_logger_load_settings(void);
 /** Use and save a new PAW3395 scale (any task; writes flash).  Applied from the next read. */
 esp_err_t nav_logger_set_counts_per_m(float counts_per_m);
 
-/** Call from the sampling task once per tick, after the IMU poll of that tick. */
-void nav_logger_update(const motion_sample_t *sample, const imu_frame_t *frames, size_t count);
+/** Call from the sampling task once per tick, after the IMU poll of that tick (aux may be NULL). */
+void nav_logger_update(const motion_sample_t *sample, const imu_frame_t *frames, size_t count,
+                       const nav_aux_t *aux);
 
 /** Yaw to 0 and the trajectory to the origin at the next tick (any task). */
 void nav_logger_request_reset(void);

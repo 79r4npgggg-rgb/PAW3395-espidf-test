@@ -145,6 +145,16 @@ size_t motion_protocol_encode_imu(uint8_t *buffer, size_t capacity, uint32_t pac
         out = put_f32(out, record->center_x_mm);
         out = put_f32(out, record->center_y_mm);
         out = put_f32(out, record->distance_mm);
+        const nav_aux_t *aux = &record->aux;
+        out = put_u16(out, aux->tof_distance_mm);
+        *out++ = aux->tof_status;
+        *out++ = aux->flags;
+        out = put_u16(out, aux->tof_signal_kcps);
+        out = put_u16(out, aux->tof_sigma_q2);
+        out = put_f32(out, aux->ride_height_mm);
+        out = put_u32(out, aux->hall_pulses);
+        out = put_f32(out, aux->spur_rpm);
+        out = put_f32(out, aux->motor_rpm);
     }
     return size;
 }
